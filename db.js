@@ -1,7 +1,7 @@
-// db.js — MongoDB data layer (official driver, no ORM).
+// db.js: MongoDB data layer (official driver, no ORM).
 //
 // The rest of the app only depends on the functions exported below, so the
-// storage engine is fully swappable — this file replaced the earlier SQLite
+// storage engine is fully swappable: this file replaced the earlier SQLite
 // layer without touching the API routes' behaviour.
 //
 // Connection string comes from MONGODB_URI (a MongoDB Atlas SRV URI in
@@ -24,7 +24,7 @@ let pageviews; // daily per-path counters
 // Live collection handles for the account layer (populated by connectDb).
 export const collections = {};
 
-/** Connect once at startup. The server refuses to boot if this fails —
+/** Connect once at startup. The server refuses to boot if this fails:
  *  better to crash loudly than to silently drop leads. */
 export async function connectDb() {
   await client.connect();
@@ -44,6 +44,8 @@ export async function connectDb() {
     authFails: db.collection('auth_fails'),
     subscribers: db.collection('subscribers'),
     adminSessions: db.collection('admin_sessions'),
+    twoStep: db.collection('two_step'),
+    mailLog: db.collection('mail_log'),
   });
 
   await enquiries.createIndexes([
@@ -56,6 +58,12 @@ export async function connectDb() {
   await db.collection('subscribers').createIndex({ email: 1 }, { unique: true, name: 'uniq_sub_email' });
   await db.collection('admin_sessions').createIndex({ token_hash: 1 }, { unique: true, name: 'uniq_admin_tok' });
   await db.collection('admin_sessions').createIndex({ created_dt: 1 }, { expireAfterSeconds: 7 * 86400, name: 'ttl_admin_sess' });
+
+  await db.collection('two_step').createIndex({ token_hash: 1 }, { unique: true, name: 'uniq_two_step' });
+  await db.collection('two_step').createIndex({ created_dt: 1 }, { expireAfterSeconds: 600, name: 'ttl_two_step' });
+  await db.collection('mail_log').createIndex({ ts: 1 }, { expireAfterSeconds: 86400, name: 'ttl_mail_log' });
+  await db.collection('payments').createIndex({ rzp_order_id: 1 }, { name: 'idx_pay_rzp', sparse: true });
+  await db.collection('payments').createIndex({ rzp_order_ids: 1 }, { name: 'idx_pay_rzp_all', sparse: true });
 
   // Round-trip ping so a bad URI/credentials fail at boot, not first request.
   await db.command({ ping: 1 });
@@ -107,6 +115,8 @@ export async function setStatus(id, status) {
 /** Cheap daily page-view counter: one doc per (day, path). */
 export async function recordPageview(path) {
   const day = new Date().toISOString().slice(0, 10);
+  const seen = await pageviews.updateOne({ day, path }, { $inc: { n: 1 } });
+  if (seen.matchedCount || (await pageviews.countDocuments({ day }, { limit: 300 })) >= 300) return; // cap new rows per day
   await pageviews.updateOne(
     { day, path },
     { $inc: { n: 1 }, $setOnInsert: { first_seen: new Date() } },
@@ -122,6 +132,11 @@ export async function addSubscriber(email) {
     { upsert: true }
   );
   return Boolean(r.upsertedId);
+}
+
+// Removes a newsletter address. Saying whether it was there would reveal who subscribes.
+export async function removeSubscriber(email) {
+  await collections.subscribers.deleteOne({ email: String(email).toLowerCase() });
 }
 
 export async function closeDb() {

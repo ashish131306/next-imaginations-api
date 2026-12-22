@@ -1,4 +1,4 @@
-// crypto-fields.js — application-level field encryption (AES-256-GCM).
+// crypto-fields.js: application-level field encryption (AES-256-GCM).
 //
 // Used for data that must be unreadable even to someone who gets a copy of the
 // database: TOTP 2FA secrets and free-text lead PII. AES-256-GCM is
@@ -6,7 +6,7 @@
 //
 // The key comes from ENCRYPTION_KEY (32 bytes, base64). Values are tagged with
 // an "enc.v1." prefix so decrypt() can transparently pass through anything that
-// isn't encrypted — existing plaintext rows keep working with no migration.
+// isn't encrypted: existing plaintext rows keep working with no migration.
 
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 

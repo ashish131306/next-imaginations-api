@@ -1,4 +1,4 @@
-// account-db.js — MongoDB data layer for accounts, sessions, OTPs, orders,
+// account-db.js: MongoDB data layer for accounts, sessions, OTPs, orders,
 // payments, tickets and credits. Ported 1:1 from the SQLite q/q2 layer so
 // auth.js behaves identically.
 //
@@ -12,6 +12,7 @@
 //     case-insensitive.
 
 import { ObjectId } from 'mongodb';
+import { createHash } from 'node:crypto';
 import { collections } from './db.js';
 import { encrypt, decrypt } from './crypto-fields.js';
 
@@ -62,6 +63,7 @@ function decUser(u) {
   if (!u) return u;
   if (u.phone) u.phone = decrypt(u.phone);
   if (u.totp_secret) u.totp_secret = decrypt(u.totp_secret);
+  if (u.totp_pending) u.totp_pending = decrypt(u.totp_pending);
   return u;
 }
 export async function userByEmail(email) {
@@ -97,14 +99,49 @@ export async function setPassword(hash, id) {
 export async function setMfa(on, id) {
   await c.users.updateOne({ _id: oid(id) }, { $set: { mfa_enabled: on ? 1 : 0, updated_at: nowStr() } });
 }
-export async function setTotpSecret(id, secret) {
-  await c.users.updateOne({ _id: oid(id) }, { $set: { totp_secret: encrypt(secret), totp_enabled: 0, updated_at: nowStr() } });
+// A new secret waits in totp_pending until a code from it is confirmed, so
+// starting set-up never weakens an authenticator that is already on.
+export async function setTotpPending(id, secret) {
+  await c.users.updateOne({ _id: oid(id) }, { $set: { totp_pending: encrypt(secret), updated_at: nowStr() } });
 }
-export async function enableTotp(id) {
-  await c.users.updateOne({ _id: oid(id) }, { $set: { totp_enabled: 1, updated_at: nowStr() } });
+export async function enableTotp(id, secret, step) {
+  await c.users.updateOne({ _id: oid(id) }, { $set: { totp_secret: encrypt(secret), totp_pending: null, totp_enabled: 1, totp_last_step: step, updated_at: nowStr() } });
 }
 export async function disableTotp(id) {
-  await c.users.updateOne({ _id: oid(id) }, { $set: { totp_secret: null, totp_enabled: 0, updated_at: nowStr() } });
+  await c.users.updateOne({ _id: oid(id) }, { $set: { totp_secret: null, totp_pending: null, totp_enabled: 0, updated_at: nowStr() } });
+}
+/** True once per 30-second code: a code that has been used is refused. */
+export async function useTotpStep(id, step) {
+  const r = await c.users.updateOne(
+    { _id: oid(id), $or: [{ totp_last_step: { $exists: false } }, { totp_last_step: null }, { totp_last_step: { $lt: step } }] },
+    { $set: { totp_last_step: step } });
+  return r.modifiedCount === 1;
+}
+
+/* ── between "password was right" and "signed in" ──────────────── */
+export async function createTwoStep(tokenHash, userId, method, via) {
+  await c.twoStep.insertOne({ token_hash: tokenHash, user_id: String(userId), method, via, attempts: 0, created_dt: new Date() });
+}
+/** Counts the attempt and returns the ticket in one step, so guesses sent in
+ *  parallel cannot slip past the limit. */
+export async function tryTwoStep(tokenHash, method, max = 5) {
+  const fresh = { token_hash: tokenHash, method, created_dt: { $gt: new Date(Date.now() - 600_000) } };
+  const t = await c.twoStep.findOneAndUpdate({ ...fresh, attempts: { $lt: max } }, { $inc: { attempts: 1 } });
+  if (t) return { ticket: t };
+  return { exhausted: Boolean(await c.twoStep.findOne(fresh)) };
+}
+export async function endTwoStep(tokenHash) {
+  await c.twoStep.deleteOne({ token_hash: tokenHash });
+}
+
+/** At most `max` automatic emails a day to one address, however many forms are sent. */
+export async function mayAutoMail(email, max = 3) {
+  const day = new Date().toISOString().slice(0, 10);
+  const _id = day + ':' + createHash('sha256').update(String(email).toLowerCase()).digest('hex');
+  const count = () => c.mailLog.findOneAndUpdate({ _id }, { $inc: { n: 1 }, $setOnInsert: { ts: new Date() } }, { upsert: true, returnDocument: 'after' });
+  // Two first-ever emails at once can both try to create the row; the loser retries.
+  const row = await count().catch((e) => { if (e.code === 11000) return count(); throw e; });
+  return row.n <= max;
 }
 export async function setReferredBy(id, code) {
   await c.users.updateOne({ _id: oid(id) }, { $set: { referred_by: code } });
@@ -142,11 +179,13 @@ export async function freshOtp(email, purpose) {
     email: String(email).toLowerCase(), purpose, consumed_at: null, expires_at: { $gt: nowStr() },
   }).sort({ _id: -1 }).limit(1).next());
 }
-export async function bumpOtp(id) {
-  await c.otps.updateOne({ _id: oid(id) }, { $inc: { attempts: 1 } });
+/** Counts a guess and allows it only while fewer than `max` were made (atomic). */
+export async function takeOtpAttempt(id, max = 5) {
+  return Boolean(await c.otps.findOneAndUpdate({ _id: oid(id), consumed_at: null, attempts: { $lt: max } }, { $inc: { attempts: 1 } }));
 }
 export async function consumeOtp(id) {
-  await c.otps.updateOne({ _id: oid(id) }, { $set: { consumed_at: nowStr() } });
+  const r = await c.otps.updateOne({ _id: oid(id), consumed_at: null }, { $set: { consumed_at: nowStr() } });
+  return r.modifiedCount === 1;
 }
 export async function recentOtps(email) {
   return c.otps.countDocuments({ email: String(email).toLowerCase(), created_at: { $gt: nowStr(-3600 * 1000) } });
@@ -156,11 +195,11 @@ export async function purgeOtps(email) {
 }
 
 /* ── sessions ──────────────────────────────────────────────────── */
-export async function createSession(tokenHash, userId, ip, ua) {
+export async function createSession(tokenHash, userId, ip, ua, via = 'password') {
   await c.sessions.insertOne({
     token_hash: tokenHash, user_id: String(userId),
     created_at: nowStr(), expires_at: nowStr(30 * 86400 * 1000),
-    ip: ip || null, user_agent: ua || null, revoked_at: null, created_dt: new Date(),
+    ip: ip || null, user_agent: ua || null, revoked_at: null, via, created_dt: new Date(),
   });
 }
 export async function sessionByHash(tokenHash) {
@@ -191,7 +230,7 @@ export async function enquiriesByEmail(email) {
     .project({ interest: 1, message: 1, source: 1, status: 1, created_at: 1 }).toArray())
     .map((e) => ({ ...pub(e), message: decrypt(e.message), created_at: fmtDate(e.created_at) }));
 }
-// enquiries.created_at is a BSON Date (written by the enquiry API) — render it
+// enquiries.created_at is a BSON Date (written by the enquiry API): render it
 // in the same string format the dashboard expects.
 const fmtDate = (d) => d instanceof Date ? d.toISOString().slice(0, 19).replace('T', ' ') : d;
 
@@ -227,25 +266,36 @@ export async function paymentById(id, userId, email) {
   const _id = oid(id); if (!_id) return null;
   return pub(await c.payments.findOne({ _id, $or: [{ user_id: String(userId) }, { email: ciEmail(email) }] }));
 }
+// Moves a payment from one status to the next, once. Returns null if it was not in `from`.
+export async function movePayment(id, from, to, { method = null, reference = null } = {}) {
+  const set = { status: to, updated_at: nowStr() };
+  if (to === 'received') Object.assign(set, { paid_at: nowStr(), reference: reference || 'Recorded by hand', ...(method ? { method } : {}) });
+  if (to === 'refunded') set.refunded_at = nowStr();
+  const _id = oid(id);
+  if (!_id) return null;
+  const r = await c.payments.updateOne({ _id, status: from }, { $set: set });
+  return r.modifiedCount === 1 ? pub(await c.payments.findOne({ _id })) : null;
+}
 export async function setStage(stage, status, id) {
   await c.orders.updateOne({ _id: oid(id) }, { $set: { stage, status, updated_at: nowStr() } });
-}
-export async function markPaid(reference, id) {
-  await c.payments.updateOne({ _id: oid(id) }, { $set: { status: 'received', reference, paid_at: nowStr() } });
 }
 
 /* ── erasure (right to be forgotten; ledgers anonymised) ───────── */
 export async function anonOrders(userId, email) {
   await c.orders.updateMany({ $or: [{ user_id: String(userId) }, { email: ciEmail(email) }] },
-    { $set: { user_id: null, email: null } });
+    { $set: { user_id: null, email: null, notes: null } });
 }
 export async function anonPayments(userId, email) {
   await c.payments.updateMany({ $or: [{ user_id: String(userId) }, { email: ciEmail(email) }] },
-    { $set: { user_id: null, email: null } });
+    { $set: { user_id: null, email: null, payer_name: null, note: null } });
 }
 export async function anonEnquiries(email) {
   await c.enquiries.updateMany({ email: ciEmail(email) },
-    { $set: { name: '[deleted user]', email: 'deleted@user.invalid', company: null, ip: null, user_agent: null } });
+    { $set: { name: '[deleted user]', email: 'deleted@user.invalid', company: null, message: null, ip: null, user_agent: null, referrer: null, landing: null, utm: null } });
+}
+export async function forgetEmail(email) {
+  await c.subscribers.deleteMany({ email: String(email).toLowerCase() });
+  await c.authFails.deleteMany({ k: String(email).toLowerCase() });
 }
 
 /* ── tickets ───────────────────────────────────────────────────── */
@@ -356,14 +406,25 @@ export async function createPendingPayment(p) {
   });
   return String(insertedId);
 }
-export async function setPaymentRzpOrder(id, rzpOrderId) {
-  const _id = oid(id); if (!_id) return;
-  await c.payments.updateOne({ _id }, { $set: { rzp_order_id: rzpOrderId } });
+/** Remember every checkout opened for a payment, not just the latest: the
+ *  customer may finish in the first window after opening a second. */
+export async function setPaymentRzpOrder(p, rzpOrderId) {
+  await c.payments.updateOne({ _id: oid(p.id) }, {
+    $set: { rzp_order_id: rzpOrderId },
+    $addToSet: { rzp_order_ids: { $each: [p.rzp_order_id, rzpOrderId].filter(Boolean) } },
+  });
 }
-export async function markPaymentPaidByRzpOrder(rzpOrderId, reference) {
-  const doc = await c.payments.findOne({ rzp_order_id: rzpOrderId });
+/** Pending → received, once. The status is part of the update's condition, so
+ *  of two simultaneous confirmations only one can win. */
+export async function markPaymentPaidByRzpOrder({ orderId, reference, paidPaise = null, invoiceId = null }) {
+  const id = String(orderId);
+  const match = { $or: [{ rzp_order_id: id }, { rzp_order_ids: id }], ...(invoiceId ? { _id: oid(invoiceId) } : {}) };
+  const doc = pub(await c.payments.findOne(match));
   if (!doc) return { found: false };
-  if (doc.status === 'received') return { found: true, alreadyPaid: true, payment: pub(doc) };
-  await c.payments.updateOne({ _id: doc._id }, { $set: { status: 'received', reference, paid_at: nowStr() } });
-  return { found: true, alreadyPaid: false, payment: pub({ ...doc, status: 'received', reference, paid_at: nowStr() }) };
+  if (doc.status !== 'pending') return { found: true, alreadyPaid: true, payment: doc };
+  if (paidPaise !== null && Number(paidPaise) !== doc.amount_inr * 100) return { found: true, mismatch: true, payment: doc };
+  const paid = { status: 'received', reference, paid_at: nowStr() };
+  const r = await c.payments.updateOne({ _id: doc._id, status: 'pending' }, { $set: paid });
+  if (r.modifiedCount !== 1) return { found: true, alreadyPaid: true, payment: pub(await c.payments.findOne({ _id: doc._id })) };
+  return { found: true, alreadyPaid: false, payment: { ...doc, ...paid } };
 }
