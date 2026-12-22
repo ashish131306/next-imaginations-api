@@ -1,29 +1,32 @@
-// server.js — Next Imaginations enquiry API (Render + MongoDB Atlas build).
+// server.js: Next Imaginations enquiry API (Render + MongoDB Atlas build).
 //
 // API-only: the static site lives on Vercel. Endpoints:
 //
-//   GET   /api/health          — liveness probe (used by Render health checks)
-//   POST  /api/enquiries       — record a contact-form or bundle-builder enquiry
-//   GET   /api/enquiries       — list enquiries      (Bearer ADMIN_TOKEN)
-//   PATCH /api/enquiries/:id   — update lead status  (Bearer ADMIN_TOKEN)
+//   GET   /api/health         : liveness probe (used by Render health checks)
+//   POST  /api/enquiries      : record a contact-form or bundle-builder enquiry
+//   GET   /api/enquiries      : list enquiries      (Bearer ADMIN_TOKEN)
+//   PATCH /api/enquiries/:id  : update lead status  (Bearer ADMIN_TOKEN)
 //
-// Data lives in MongoDB (Atlas in production) — the service itself is
+// Data lives in MongoDB (Atlas in production): the service itself is
 // stateless, so it needs no persistent disk and restarts are harmless.
 
 import 'dotenv/config';
 import express from 'express';
-import { lookup } from 'node:dns/promises';
 import { connectDb, createEnquiry, listEnquiries, countEnquiries, setStatus, closeDb } from './db.js';
-import { recordPageview, addSubscriber } from './db.js';
+import { recordPageview, addSubscriber, removeSubscriber } from './db.js';
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { ensureAccountIndexes, createPayment, createPendingPayment, markPaymentPaidByRzpOrder } from './account-db.js';
+import { ensureAccountIndexes, createPendingPayment, mayAutoMail } from './account-db.js';
+import { settlePayment } from './settle.js';
+import { safeFetch, RefusedAddress } from './safe-fetch.js';
+import { asyncRoutes } from './async-routes.js';
 import authRouter, { adminAuthOk } from './auth.js';
-import { verifyMail, mailConfigured, sendMail, sendBranded } from './mailer.js';
+import { verifyMail, mailConfigured, sendMail, sendBranded, greeting } from './mailer.js';
+import { encryptionReady } from './crypto-fields.js';
 
-const app = express();
+const app = asyncRoutes(express());
 const PORT = process.env.PORT || 3000;
 
-// Render sits behind a proxy — this makes req.ip the real client IP,
+// Render sits behind a proxy: this makes req.ip the real client IP,
 // which the per-IP rate limiter below depends on.
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
@@ -33,7 +36,7 @@ app.use((req, res, next) => {
     res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
   }
   // A JSON/PDF API never needs to run scripts, be framed, or be embedded
-  // cross-origin — say so explicitly on every response.
+  // cross-origin: say so explicitly on every response.
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
   res.setHeader('X-Frame-Options', 'DENY');
@@ -52,7 +55,7 @@ const SITE_URL = process.env.PUBLIC_URL || 'https://www.nextimaginations.com';
 const inr = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
 
 // Optional WhatsApp owner alerts via the official Cloud API. Dormant until
-// WHATSAPP_TOKEN, WHATSAPP_PHONE_ID and OWNER_WHATSAPP are set — email is the
+// WHATSAPP_TOKEN, WHATSAPP_PHONE_ID and OWNER_WHATSAPP are set: email is the
 // default, always-on channel. (Business-initiated messages need an approved
 // template; set WHATSAPP_TEMPLATE to use one, otherwise a plain text is sent,
 // which delivers if you've messaged the number in the last 24h.)
@@ -63,7 +66,7 @@ const WA = {
   template: process.env.WHATSAPP_TEMPLATE || '',
 };
 function notifyWhatsApp(text) {
-  if (!WA.token || !WA.phoneId || !WA.to) return; // not configured — skip silently
+  if (!WA.token || !WA.phoneId || !WA.to) return; // not configured: skip silently
   const body = WA.template
     ? { messaging_product: 'whatsapp', to: WA.to, type: 'template',
         template: { name: WA.template, language: { code: 'en' }, components: [{ type: 'body', parameters: [{ type: 'text', text: text.slice(0, 900) }] }] } }
@@ -78,14 +81,16 @@ function notifyWhatsApp(text) {
 
 // Fire-and-forget: e-mail must never delay or break the API response.
 function notifyNewEnquiry(lead) {
-  const first = String(lead.name || 'there').split(' ')[0];
+  const first = greeting(lead.name);
   const src = lead.source || 'contact';
 
-  // (a) Owner alert — full lead detail, one-tap reply.
+  // (a) Owner alert: full lead detail, one-tap reply.
   const detail = [
     `New ${src} enquiry from ${lead.name} <${lead.email}>.`,
     lead.company ? `Company: ${lead.company}` : null,
     lead.interest ? `Interest: ${lead.interest}` : null,
+    lead.budget ? `Budget: ${lead.budget}` : null,
+    lead.timeline ? `Timeline: ${lead.timeline}` : null,
     Array.isArray(lead.services) && lead.services.length ? `Services: ${lead.services.join(', ')}` : null,
     lead.estimate && (lead.estimate.once || lead.estimate.monthly)
       ? `Estimate: ${lead.estimate.once ? inr(lead.estimate.once) + ' one-time' : ''}${lead.estimate.monthly ? ' + ' + inr(lead.estimate.monthly) + '/mo' : ''}` : null,
@@ -95,7 +100,7 @@ function notifyNewEnquiry(lead) {
   ].filter((x) => x !== null);
   sendBranded({
     to: OWNER_EMAIL,
-    subject: `New ${src} enquiry — ${lead.name}`,
+    subject: `New ${src} enquiry from ${lead.name}`,
     heading: `New enquiry from ${lead.name}`,
     lines: detail,
     cta: { label: `Reply to ${first}`, url: `mailto:${lead.email}?subject=Re:%20your%20enquiry%20to%20Next%20Imaginations` },
@@ -106,46 +111,45 @@ function notifyNewEnquiry(lead) {
 
   // (b) Auto-acknowledgment to the person who wrote in.
   const ackLines = [
-    `Thanks for reaching out to Next Imaginations. This is a quick automatic note to confirm your message arrived safely — nothing more is needed from you right now.`,
-    `A principal reads every enquiry personally and will reply within one business day. If it's urgent, call or WhatsApp us on +91 89300 06242.`,
+    `We have received your message, and one of our team will reply within one business day.`,
+    `If it is urgent, please call or WhatsApp us on +91 89300 06242. Our office hours are Monday to Saturday, 9am to 7pm IST.`,
   ];
-  if (src === 'bundle') ackLines.push('We\'ll come back with a clear, fixed quote for the services you selected — no open meters, no surprises.');
-  sendBranded({
+  if (src === 'bundle') ackLines.push('Our reply will include a fixed quote for the services you selected.');
+  mayAutoMail(lead.email).then((ok) => ok && sendBranded({
     to: lead.email,
-    subject: 'We received your message — Next Imaginations',
-    heading: `Thanks, ${first} — we\'ve got it`,
+    subject: 'We have received your enquiry | Next Imaginations',
+    heading: `Hello ${first}, thank you for contacting us`,
     lines: ackLines,
-    cta: { label: 'Explore our work', url: `${SITE_URL}/work` },
-  }).catch((e) => console.error('[mail] ack failed:', e.message));
+    cta: { label: 'See our work', url: `${SITE_URL}/work` },
+  })).catch((e) => console.error('[mail] ack failed:', e.message));
 }
 
 // Site-check tool: e-mail the actual scan report to the visitor + alert owner.
 function notifySiteCheck({ email, url, score, ms, checks }) {
   const passed = checks.filter((c) => c.ok).length;
   const failing = checks.filter((c) => !c.ok);
-  const first = (email.split('@')[0] || 'there');
   const reportLines = [
-    `Here's your free website health check for ${url}.`,
-    `Overall score: ${score}/100  (${passed} of ${checks.length} checks passed, first response ${ms} ms).`,
+    `Here are the results of the website check you ran for ${url}.`,
+    `Score: ${score} out of 100. ${passed} of ${checks.length} checks passed, and the first response took ${ms} ms.`,
   ];
   if (failing.length) {
-    reportLines.push('', 'Top things worth fixing:');
-    failing.slice(0, 6).forEach((c) => reportLines.push(`• ${c.k} — ${c.tip}`));
+    reportLines.push('', 'What to fix first:');
+    failing.slice(0, 6).forEach((c) => reportLines.push(`${c.k}: ${c.tip}`));
   } else {
-    reportLines.push('', 'Every check passed — your site is in great shape.');
+    reportLines.push('', 'Your website passed all the checks we run.');
   }
-  reportLines.push('', 'Want us to fix these for you? Reply to this email or call +91 89300 06242. Your first project comes at founding-client rates.');
-  sendBranded({
+  reportLines.push('', failing.length ? 'If you would like us to fix these, reply to this email or call +91 89300 06242. We will send you a fixed quote.' : 'If you have any questions, reply to this email or call +91 89300 06242.');
+  mayAutoMail(email).then((ok) => ok && sendBranded({
     to: email,
-    subject: `Your website health check — ${score}/100`,
-    heading: `Your site scored ${score}/100`,
+    subject: `Your website check: ${score} out of 100`,
+    heading: `Your website scored ${score} out of 100`,
     lines: reportLines,
-    cta: { label: 'Talk to us about fixing these', url: `${SITE_URL}/contact` },
-  }).catch((e) => console.error('[mail] site-check report failed:', e.message));
+    cta: { label: 'Get a fixed quote', url: `${SITE_URL}/contact#enquiry` },
+  })).catch((e) => console.error('[mail] site-check report failed:', e.message));
 
   sendMail({
     to: OWNER_EMAIL,
-    subject: `Tool lead — ${email} scanned a site (${score}/100)`,
+    subject: `Website check: ${email} scored ${score}/100`,
     text: `${email} ran the free site check on ${url} and scored ${score}/100. Follow up within a business day.`,
   }).catch((e) => console.error('[mail] site-check owner notify failed:', e.message));
 }
@@ -159,23 +163,18 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ||
   .filter(Boolean);
 
 function originAllowed(origin) {
-  if (!origin) return false;
-  if (ALLOWED_ORIGINS.includes(origin)) return true;
-  // Allow Vercel preview deployments (e.g. next-imaginations-git-main-xyz.vercel.app)
-  try {
-    const { hostname, protocol } = new URL(origin);
-    return protocol === 'https:' && hostname.endsWith('.vercel.app');
-  } catch {
-    return false;
-  }
+  // Exact matches only. Anyone can publish a page on *.vercel.app, and an allowed
+  // origin can read a signed-in visitor's data. To try a preview deployment, add
+  // its full address to ALLOWED_ORIGINS.
+  return ALLOWED_ORIGINS.includes(origin);
 }
 
 app.use((req, res, next) => {
   const origin = req.headers.origin;
+  res.vary('Origin');
   if (origin && originAllowed(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
-    res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     res.setHeader('Access-Control-Max-Age', '86400');
@@ -267,7 +266,7 @@ app.post('/api/enquiries', rateLimit, async (req, res) => {
   const b = req.body || {};
 
   // Honeypot: real users never fill the hidden "website" field.
-  // Bots do — respond as if it worked, store nothing.
+  // Bots do: respond as if it worked, store nothing.
   if (typeof b.website === 'string' && b.website.trim() !== '') {
     return res.json({ ok: true });
   }
@@ -309,7 +308,7 @@ app.post('/api/enquiries', rateLimit, async (req, res) => {
     notifyNewEnquiry({ id, name, email,
       company: b.company ? String(b.company).trim().slice(0, 200) : null,
       interest: b.interest ? String(b.interest).trim().slice(0, 200) : null,
-      message, source: b.source ? String(b.source).trim().slice(0, 40) : 'contact',
+      message, budget, timeline, source: b.source ? String(b.source).trim().slice(0, 40) : 'contact',
       services: Array.isArray(b.services) ? sanitizeObj(b.services) : null,
       estimate: b.estimate && typeof b.estimate === 'object' ? sanitizeObj(b.estimate) : null });
 
@@ -392,29 +391,42 @@ app.post('/api/newsletter', rateLimit, async (req, res) => {
   try {
     const isNew = await addSubscriber(email);
     if (isNew) {
-      sendBranded({
+      if (await mayAutoMail(email)) sendBranded({
         to: email,
-        subject: 'You\'re on the list — Next Imaginations',
-        heading: 'Welcome aboard',
+        subject: 'You are subscribed | Next Imaginations',
+        heading: 'Thank you for subscribing',
         lines: [
-          'Thanks for subscribing to the Next Imaginations note. Once a month we send one practical security or tech tip and one short case study — no spam, and you can unsubscribe any time by replying "stop".',
-          'If you have something you\'re trying to build or fix right now, just reply to this email — a principal reads every one.',
+          'Once a month we send one practical security or technology tip and one short case study.',
+          `To stop these emails at any time: ${SITE_URL}/unsubscribe`,
+          'If you need help with something now, reply to this email and our team will get back to you.',
         ],
         cta: { label: 'See our services', url: `${SITE_URL}/services` },
       }).catch((e) => console.error('[mail] newsletter welcome failed:', e.message));
-      sendMail({ to: OWNER_EMAIL, subject: `New subscriber — ${email}`, text: `${email} subscribed to the newsletter.` }).catch(() => {});
+      sendMail({ to: OWNER_EMAIL, subject: `New subscriber: ${email}`, text: `${email} subscribed to the newsletter.` }).catch(() => {});
     }
-    res.json({ ok: true, message: isNew ? 'You\'re subscribed — check your inbox for a hello.' : 'You\'re already on the list — thanks!' });
+    res.json({ ok: true, message: isNew ? 'You are subscribed. Please check your inbox.' : 'You are already subscribed.' });
   } catch (err) {
     console.error('newsletter subscribe failed:', err.message);
     res.status(500).json({ ok: false, error: 'Could not subscribe right now. Please try again shortly.' });
   }
 });
 
+// Leaving takes one step, like joining did.
+app.post('/api/newsletter/unsubscribe', rateLimit, async (req, res) => {
+  const raw = req.body?.email;
+  const email = typeof raw === 'string' ? raw.trim().toLowerCase().slice(0, 200) : '';
+  if (!EMAIL_RE.test(email)) return res.status(400).json({ ok: false, error: 'That email address does not look valid.' });
+  try { await removeSubscriber(email); res.json({ ok: true }); }
+  catch (err) {
+    console.error('newsletter unsubscribe failed:', err.message);
+    res.status(500).json({ ok: false, error: 'Could not remove that address right now. Please try again shortly.' });
+  }
+});
+
 /* ------------------------------------------------- Public payments ------ */
 // One coupon-aware payment engine behind the site's public "make a payment"
 // flow: a fixed consultation fee OR a custom amount, with an optional promo
-// code. The amount, discount and final total are ALL computed server-side —
+// code. The amount, discount and final total are ALL computed server-side:
 // the client can never dictate what it pays. A pending payment record is
 // created at order time and flipped to received on a verified signature, so
 // every payment is tracked with its coupon and discount.
@@ -424,7 +436,8 @@ const RZP_ID = process.env.RAZORPAY_KEY_ID, RZP_SECRET = process.env.RAZORPAY_KE
 
 // Promo codes. `suggest` shows them in the coupon box. One code applies at a time.
 const COUPONS = {
-  NEWUSER5: { pct: 5, min: 100, label: 'New here? 5% off your first payment (orders over ₹100).', suggest: true },
+  // None at present. The only discounts offered are the bundle and package prices on the website.
+  // Example: SAVE5: { pct: 5, min: 100, label: '5% off', suggest: true },
 };
 
 // Resolve the base amount for a payment kind (consultation = fixed fee).
@@ -436,7 +449,7 @@ function baseFor(kind, amount) {
 function quote(kind, amount, couponCode) {
   const base = baseFor(kind, amount);
   if (!Number.isFinite(base) || base < MIN_PAY_INR) return { ok: false, error: `Amount must be at least ₹${MIN_PAY_INR}.` };
-  if (base > 1_000_000) return { ok: false, error: 'That amount is too large — please contact us for large payments.' };
+  if (base > 1_000_000) return { ok: false, error: 'That amount is too large to pay here. Please contact us to arrange it.' };
   let discount = 0, applied = null, label = null;
   const code = String(couponCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 24);
   if (code) {
@@ -472,12 +485,14 @@ app.post('/api/pay/order', rateLimit, async (req, res) => {
   const b = req.body || {};
   const name = String(b.name || '').trim().slice(0, 120);
   const email = String(b.email || '').trim().slice(0, 200);
+  if (name.length < 2 || !EMAIL_RE.test(email)) return res.status(400).json({ ok: false, error: 'Please enter your name and a valid email, so we can send your receipt.' });
   const note = String(b.note || '').trim().slice(0, 1000);
   try {
     const r = await fetch('https://api.razorpay.com/v1/orders', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Basic ' + Buffer.from(`${RZP_ID}:${RZP_SECRET}`).toString('base64') },
       body: JSON.stringify({ amount: q.total * 100, currency: 'INR', receipt: 'NI-PAY-' + Date.now(), notes: { kind: q.kind, coupon: q.coupon || '', base: String(q.subtotal) } }),
+      signal: AbortSignal.timeout(15000),
     });
     const data = await r.json();
     if (!r.ok) { console.error('rzp order failed:', JSON.stringify(data).slice(0, 200)); return res.status(502).json({ ok: false, error: 'Payment gateway error.' }); }
@@ -490,46 +505,21 @@ app.post('/api/pay/order', rateLimit, async (req, res) => {
 app.post('/api/pay/verify', rateLimit, async (req, res) => {
   if (!RZP_SECRET) return res.status(400).json({ ok: false, error: 'Not enabled.' });
   const b = req.body || {};
-  const { order_id, payment_id, signature } = b;
+  const [order_id, payment_id, signature] = ['order_id', 'payment_id', 'signature'].map((k) => String(b[k] || '').slice(0, 200));
   if (!order_id || !payment_id || !signature) return res.status(400).json({ ok: false, error: 'Missing payment fields.' });
   const expect = createHmac('sha256', RZP_SECRET).update(order_id + '|' + payment_id).digest('hex');
   const x = Buffer.from(expect), y = Buffer.from(String(signature));
   if (x.length !== y.length || !timingSafeEqual(x, y)) return res.status(400).json({ ok: false, error: 'Signature mismatch.' });
 
-  const settled = await markPaymentPaidByRzpOrder(order_id, 'RZP:' + payment_id);
-  if (!settled.found) { console.error('verify: no pending payment for order', order_id); return res.json({ ok: true }); }
-  if (settled.alreadyPaid) return res.json({ ok: true }); // idempotent — don't double-record
-
-  const p = settled.payment;
-  const name = p.payer_name || 'Client';
-  const isConsult = p.kind === 'consultation';
-  const disc = p.discount_inr ? ` (coupon ${p.coupon}, −₹${p.discount_inr})` : '';
-  try {
-    await createEnquiry({
-      name, email: p.email || null,
-      interest: isConsult ? 'Paid consultation' : 'Online payment', source: isConsult ? 'consultation' : 'payment',
-      message: `${isConsult ? 'Booked and paid a consultation' : 'Made an online payment'}: ₹${p.amount_inr}${disc} (Razorpay ${payment_id}).${p.note ? ' Note: ' + p.note : ''}`,
-      ip: req.ip, user_agent: String(req.headers['user-agent'] || '').slice(0, 300),
-    });
-    if (p.email) sendBranded({
-      to: p.email,
-      subject: isConsult ? 'Your consultation is booked — Next Imaginations' : 'Payment received — Next Imaginations',
-      heading: isConsult ? `Thanks ${name.split(' ')[0]}, your consultation is booked` : `Thanks ${name.split(' ')[0]}, we’ve received your payment`,
-      lines: isConsult ? [
-        `We’ve received your ₹${p.amount_inr} consultation payment${disc} — thank you. A senior consultant will email you within one business day to schedule a 45-minute call.`,
-        'Come with your goals and questions; you’ll leave with a clear written plan. If you go ahead with a project, this fee is fully adjusted against your first invoice.',
-      ] : [
-        `We’ve received your payment of ₹${p.amount_inr}${disc} — thank you. This note is your confirmation; a formal receipt is on its way.`,
-        'If this was for a specific project or invoice, we’ll update it right away. Questions? Just reply to this email.',
-      ],
-      cta: { label: 'See our work', url: `${SITE_URL}/work` },
-    }).catch((e) => console.error('[mail] pay ack failed:', e.message));
-    sendMail({ to: OWNER_EMAIL, subject: `PAID ${isConsult ? 'consultation' : 'payment'} — ${name} (₹${p.amount_inr})`, text: `${name} <${p.email}> paid ₹${p.amount_inr}${disc} (${p.kind}, Razorpay ${payment_id}).${p.note ? '\nNote: ' + p.note : ''}` }).catch(() => {});
-  } catch (e) { console.error('pay record failed:', e.message); }
+  const r = await settlePayment({ orderId: order_id, paymentId: payment_id, ip: req.ip, userAgent: req.headers['user-agent'] });
+  if (!r.found) {
+    console.error('verify: no pending payment for order', order_id);
+    sendMail({ to: OWNER_EMAIL, subject: `CHECK THIS PAYMENT: not on file (${payment_id})`, text: `A customer completed Razorpay payment ${payment_id} (order ${order_id}), but the website has no matching record. Please check it in the Razorpay dashboard.` }).catch(() => {});
+  }
   res.json({ ok: true });
 });
 
-// Razorpay webhook — server-to-server confirmation, independent of the
+// Razorpay webhook: server-to-server confirmation, independent of the
 // customer's browser. Guarantees a captured payment is recorded even if the
 // browser closes before the success callback. Signature-verified; dormant
 // until RAZORPAY_WEBHOOK_SECRET is set (see the Razorpay dashboard).
@@ -548,81 +538,60 @@ app.post('/api/razorpay/webhook', async (req, res) => {
     const orderId = payEnt?.order_id || ordEnt?.id;
     const paymentId = payEnt?.id || 'webhook';
     if ((evt.event === 'payment.captured' || evt.event === 'order.paid') && orderId) {
-      const settled = await markPaymentPaidByRzpOrder(orderId, 'RZP:' + paymentId);
-      if (settled.found && !settled.alreadyPaid) {
-        console.log('[webhook] reconciled payment for order', orderId);
-        sendMail({ to: OWNER_EMAIL, subject: `Payment auto-reconciled — ₹${settled.payment.amount_inr}`,
-          text: `Razorpay's webhook confirmed a payment (${paymentId}) that the browser flow hadn't recorded. It's now marked received in your dashboard. Client: ${settled.payment.email || '—'}.` }).catch(() => {});
-      }
+      const paidPaise = payEnt?.amount ?? ordEnt?.amount_paid ?? null;
+      const r = await settlePayment({ orderId, paymentId, paidPaise });
+      if (r.found && !r.alreadyPaid && !r.mismatch) console.log('[webhook] recorded payment for order', orderId);
     }
-  } catch (e) { console.error('[webhook] error:', e.message); }
-  res.json({ ok: true }); // always 2xx so Razorpay doesn't retry a handled event
+  } catch (e) {
+    // Not recorded, so say so: Razorpay keeps resending until it hears 2xx.
+    console.error('[webhook] error, asking Razorpay to retry:', e.message);
+    return res.status(503).json({ ok: false, error: 'Temporarily unavailable.' });
+  }
+  res.json({ ok: true });
 });
 
-app.post('/api/pv', async (req, res) => {
+const PAGE = /^\/(|about|services|pricing|work|contact|privacy|terms|account|(services|tools|guides|blog)\/[a-z0-9-]{1,60})(\.html)?$/;
+app.post('/api/pv', rateLimit, async (req, res) => {
   try {
     let path = String(req.body?.path || req.body?.p || '/').slice(0, 200);
     if (!path.startsWith('/')) path = '/';
     path = path.split('?')[0].split('#')[0];
-    await recordPageview(path);
+    if (PAGE.test(path)) await recordPageview(path);
   } catch { /* analytics must never break anything */ }
   res.status(204).end();
 });
 
-// Free website health check (lead magnet). SSRF-guarded: DNS-resolves the
-// target and refuses private/loopback ranges, standard ports only.
-const PRIVATE = [/^10\./, /^127\./, /^192\.168\./, /^172\.(1[6-9]|2\d|3[01])\./, /^169\.254\./, /^0\./, /^::1$/, /^f[cd]/i];
+// Free website health check (lead magnet). safe-fetch.js keeps it away from
+// private networks and caps how much it reads.
 app.post('/api/tools/site-check', rateLimit, async (req, res) => {
-  const email = String(req.body?.email || '').trim().toLowerCase();
-  let url = String(req.body?.url || '').trim();
+  const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 200);
+  let url = String(req.body?.url || '').trim().slice(0, 2000);
   if (!EMAIL_RE.test(email)) return res.status(400).json({ ok: false, error: 'Please enter a valid email so we can send you the report.' });
   if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
   let u; try { u = new URL(url); } catch { return res.status(400).json({ ok: false, error: 'That does not look like a valid URL.' }); }
-  if (!['http:', 'https:'].includes(u.protocol) || (u.port && !['80', '443'].includes(u.port))) {
-    return res.status(400).json({ ok: false, error: 'Only standard http/https URLs are supported.' });
-  }
-  try {
-    const a = await lookup(u.hostname);
-    if (PRIVATE.some((re) => re.test(a.address))) return res.status(400).json({ ok: false, error: 'That host cannot be scanned.' });
-  } catch { return res.status(400).json({ ok: false, error: 'We could not resolve that domain.' }); }
 
   const t0 = Date.now();
-  let resp, html = '';
-  try {
-    // Follow up to 3 redirects MANUALLY, re-validating each hop's hostname
-    // against the private-range list, so a public URL can't bounce the
-    // scanner into internal networks.
-    let hop = u, redirects = 0;
-    for (;;) {
-      resp = await fetch(hop.href, { redirect: 'manual', signal: AbortSignal.timeout(9000), headers: { 'User-Agent': 'NI-SiteCheck/1.0 (+https://nextimaginations.com)' } });
-      if (![301, 302, 303, 307, 308].includes(resp.status)) break;
-      if (++redirects > 3) return res.status(400).json({ ok: false, error: 'That site redirects too many times.' });
-      const loc = resp.headers.get('location');
-      if (!loc) break;
-      hop = new URL(loc, hop);
-      if (!['http:', 'https:'].includes(hop.protocol) || (hop.port && !['80', '443'].includes(hop.port))) {
-        return res.status(400).json({ ok: false, error: 'That site redirects somewhere we cannot scan.' });
-      }
-      const hopAddr = await lookup(hop.hostname).catch(() => null);
-      if (!hopAddr || PRIVATE.some((re) => re.test(hopAddr.address))) {
-        return res.status(400).json({ ok: false, error: 'That site redirects somewhere we cannot scan.' });
-      }
-    }
-    html = (await resp.text()).slice(0, 400_000);
-  } catch { return res.status(400).json({ ok: false, error: 'We could not reach that site (it may be down or blocking scanners).' }); }
+  let resp;
+  try { resp = await safeFetch(u); }
+  catch (e) {
+    return res.status(400).json({ ok: false, error: e instanceof RefusedAddress ? 'That address cannot be scanned.'
+      : e.code === 'ENOTFOUND' ? 'We could not find that domain. Check the spelling.'
+      : 'We could not reach that site (it may be down or blocking scanners).' });
+  }
+  const html = resp.html;
   const ms = Date.now() - t0;
-  const h = (n) => resp.headers.get(n) || '';
+  const h = (n) => resp.header(n);
   const m = (re) => (html.match(re) || [])[1] || '';
   const imgs = html.match(/<img\b[^>]*>/gi) || [];
   const withAlt = imgs.filter((t) => /\balt\s*=\s*["'][^"']+["']/i.test(t)).length;
   const checks = [
     { k: 'HTTPS in use', ok: resp.url.startsWith('https://'), w: 3, tip: 'Serve the site over HTTPS with a valid certificate.' },
-    { k: 'Response time under 1.5s', ok: ms < 1500, w: 3, tip: `First response took ${ms} ms — aim for under 1500 ms.` },
-    { k: 'Title tag present (10\u201365 chars)', ok: (() => { const t = m(/<title[^>]*>([^<]*)<\/title>/i).trim(); return t.length >= 10 && t.length <= 65; })(), w: 2, tip: 'Write a unique 10\u201365 character title for search results.' },
-    { k: 'Meta description present', ok: /<meta[^>]+name=["']description["'][^>]+content=["'][^"']{40,}/i.test(html), w: 2, tip: 'Add a 120\u2013160 character meta description.' },
-    { k: 'Single H1 heading', ok: (html.match(/<h1[\s>]/gi) || []).length === 1, w: 1, tip: 'Use exactly one H1 per page.' },
-    { k: 'Viewport meta (mobile-ready)', ok: /<meta[^>]+name=["']viewport["']/i.test(html), w: 2, tip: 'Add a responsive viewport meta tag.' },
-    { k: 'Image alt coverage \u2265 80%', ok: imgs.length === 0 || withAlt / imgs.length >= 0.8, w: 1, tip: `Only ${withAlt}/${imgs.length} images have alt text.` },
+    { k: 'First response under 1.5 seconds', ok: ms < 1500, w: 3, tip: `First response took ${ms} ms. Aim for under 1500 ms.` },
+    { k: 'Title tag present (10 to 65 characters)', ok: (() => { const t = m(/<title[^>]*>([^<]*)<\/title>/i).trim(); return t.length >= 10 && t.length <= 65; })(), w: 2, tip: 'Write a unique title of 10 to 65 characters for search results.' },
+    { k: 'Meta description present', ok: /<meta[^>]+name=["']description["'][^>]+content=["'][^"']{40,}/i.test(html), w: 2, tip: 'Add a meta description of 120 to 160 characters.' },
+    { k: 'One main heading (H1)', ok: (html.match(/<h1[\s>]/gi) || []).length === 1, w: 1, tip: 'Use exactly one H1 per page.' },
+    { k: 'Ready for phones (viewport tag)', ok: /<meta[^>]+name=["']viewport["']/i.test(html), w: 2, tip: 'Add a responsive viewport meta tag.' },
+    { k: 'At least 80% of images have alt text', ok: imgs.length === 0 || withAlt / imgs.length >= 0.8, w: 1, tip: `Only ${withAlt}/${imgs.length} images have alt text.` },
     { k: 'Compression enabled', ok: /gzip|br|deflate/.test(h('content-encoding')), w: 2, tip: 'Enable gzip/brotli compression on the server.' },
     { k: 'HSTS header', ok: Boolean(h('strict-transport-security')), w: 2, tip: 'Add Strict-Transport-Security to enforce HTTPS.' },
     { k: 'X-Content-Type-Options', ok: h('x-content-type-options').toLowerCase() === 'nosniff', w: 1, tip: 'Add X-Content-Type-Options: nosniff.' },
@@ -633,7 +602,7 @@ app.post('/api/tools/site-check', rateLimit, async (req, res) => {
   const got = checks.reduce((a, c) => a + (c.ok ? c.w : 0), 0);
   const score = Math.round((got / max) * 100);
   try {
-    await createEnquiry({ name: 'Site-check lead', email, company: null, interest: 'Website health check', message: `Scanned ${u.href} \u2014 score ${score}/100 (${ms} ms).`, source: 'tool', ip: req.ip, user_agent: String(req.headers['user-agent'] || '').slice(0, 300) });
+    await createEnquiry({ name: 'Site-check lead', email, company: null, interest: 'Website health check', message: `Scanned ${u.href}, score ${score}/100 (${ms} ms).`, source: 'tool', ip: req.ip, user_agent: String(req.headers['user-agent'] || '').slice(0, 300) });
   } catch { /* the scan result still goes back to the visitor */ }
   const publicChecks = checks.map(({ k, ok, tip }) => ({ k, ok, tip }));
   notifySiteCheck({ email, url: resp.url, score, ms, checks: publicChecks });
@@ -645,7 +614,7 @@ app.use((_req, res) => res.status(404).json({ ok: false, error: 'Not found.' }))
 // Last-resort error handler: log with an id, never leak internals.
 app.use((err, req, res, _next) => {
   const id = Math.random().toString(36).slice(2, 10);
-  console.error(`[err ${id}] ${req.method} ${req.path} — ${err.status || 500} ${err.message}`);
+  console.error(`[err ${id}] ${req.method} ${req.path}: ${err.status || 500} ${err.message}`);
   if (res.headersSent) return;
   const status = err.type === 'entity.too.large' ? 413 : (err.status && err.status < 500 ? err.status : 500);
   const msg = status === 413 ? 'Request too large.' : status < 500 ? 'Bad request.' : `Something went wrong on our side (ref ${id}).`;
@@ -662,19 +631,20 @@ try {
   await ensureAccountIndexes();
   console.log('MongoDB connected.');
 } catch (err) {
-  console.error('FATAL: could not connect to MongoDB —', err.message);
+  console.error('FATAL: could not connect to MongoDB:', err.message);
   process.exit(1);
 }
 
+if (!encryptionReady) console.warn('ENCRYPTION_KEY is missing or not 32 bytes: phone numbers, messages and 2FA secrets are being stored unencrypted.');
 if (mailConfigured) {
   verifyMail().then((r) => console.log(r.ok ? 'SMTP verified.' : `SMTP PROBLEM: ${r.error || ''} ${r.response || ''}`));
 } else {
-  console.log('SMTP not configured — mail falls back to console logging.');
+  console.log('SMTP not configured, so mail falls back to console logging.');
 }
 
 const server = app.listen(PORT, () => {
   console.log(`Next Imaginations API listening on :${PORT}`);
-  console.log(`Allowed origins: ${ALLOWED_ORIGINS.join(', ')} (+ *.vercel.app previews)`);
+  console.log(`Allowed origins: ${ALLOWED_ORIGINS.join(', ')} `);
 });
 
 // Keep-alive must outlive the platform load-balancer's idle window to avoid
