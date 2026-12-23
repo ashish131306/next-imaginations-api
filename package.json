@@ -1,7 +1,7 @@
 {
   "name": "next-imaginations-api",
-  "version": "3.1.0",
-  "description": "Next Imaginations API — enquiries + client accounts (Render + MongoDB Atlas build).",
+  "version": "4.0.0",
+  "description": "The server behind nextimaginations.com: forms, payments, client accounts and the owner's dashboard.",
   "private": true,
   "type": "module",
   "engines": {
@@ -11,15 +11,16 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "enquiries": "node scripts/list-enquiries.js",
-    "test": "node --test --test-reporter=spec test/api.test.mjs test/safe-fetch.test.mjs"
+    "restore": "node scripts/restore-backup.js",
+    "test": "node --test --test-reporter=spec test/api.test.mjs test/fixes.test.mjs test/safe-fetch.test.mjs"
   },
   "dependencies": {
-    "bcryptjs": "^2.4.3",
-    "dotenv": "^16.4.7",
-    "express": "^4.22.3",
-    "mongodb": "^7.10.1",
-    "nodemailer": "^10.6.10",
-    "pdfkit": "^0.19.1",
+    "bcryptjs": "^3.0.3",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "mongodb": "^8.0.0",
+    "nodemailer": "^11.1.0",
+    "pdfkit": "^0.21.0",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {

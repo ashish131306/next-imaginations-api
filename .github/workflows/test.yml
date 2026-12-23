@@ -1,0 +1,27 @@
+# Runs on every change. Render publishes a change only when this passes
+# (Render, Settings, Auto-Deploy: After CI Checks Pass).
+name: Tests
+on:
+  push: { branches: [main] }
+  pull_request:
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency: { group: "tests-${{ github.ref }}", cancel-in-progress: true }
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - run: npm ci
+      - name: Tools the tests need
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils
+          echo "::ffff:127.0.0.1 internal.test" | sudo tee -a /etc/hosts
+          sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0
+      - name: The real server against a real, temporary database
+        run: npm test
+      - name: Known weaknesses in the libraries
+        run: npm audit --omit=dev --audit-level=high

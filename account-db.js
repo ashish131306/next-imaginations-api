@@ -15,6 +15,7 @@ import { ObjectId } from 'mongodb';
 import { createHash } from 'node:crypto';
 import { collections } from './db.js';
 import { encrypt, decrypt } from './crypto-fields.js';
+import { DAYS_TO_PAY, addDays, dueOn, isOverdue, today } from './dates.js';
 
 const c = collections; // { users, otps, sessions, orders, payments, tickets, ticketReplies, credits, enquiries }
 
@@ -48,11 +49,13 @@ export async function ensureAccountIndexes() {
 }
 
 /* ── durable brute-force throttle (survives restarts) ──────────── */
-export async function recordAuthFail(key) {
-  await c.authFails.insertOne({ k: String(key).toLowerCase(), ts: new Date() });
-}
-export async function authFailCount(key, windowMs = 15 * 60 * 1000) {
-  return c.authFails.countDocuments({ k: String(key).toLowerCase(), ts: { $gt: new Date(Date.now() - windowMs) } });
+/** Counts a try, then says whether it is allowed. Counting comes first, so tries
+ *  sent at the same moment cannot slip past the limit together. */
+export async function takeTry(key, max = 10, windowMs = 15 * 60 * 1000) {
+  const k = String(key).toLowerCase(), { insertedId } = await c.authFails.insertOne({ k, ts: new Date() });
+  const n = await c.authFails.countDocuments({ k, ts: { $gt: new Date(Date.now() - windowMs) } });
+  if (n > max) await c.authFails.deleteOne({ _id: insertedId }); // a refused try does not make the wait longer
+  return n <= max;
 }
 export async function clearAuthFails(key) {
   await c.authFails.deleteMany({ k: String(key).toLowerCase() });
@@ -73,17 +76,18 @@ export async function userById(id) {
   const _id = oid(id); if (!_id) return null;
   return decUser(pub(await c.users.findOne({ _id })));
 }
-export async function createUser(u) {
-  const { insertedId } = await c.users.insertOne({
-    name: u.name, email: u.email, phone: encrypt(u.phone), company: u.company,
-    password_hash: u.password_hash,
-    email_verified_at: null, mfa_enabled: 0,
-    consent_version: u.consent_version, consent_at: nowStr(),
-    marketing_optin: u.marketing_optin ? 1 : 0,
-    ref_code: null, referred_by: null,
-    created_at: nowStr(), updated_at: nowStr(),
-  });
-  return String(insertedId);
+/** Turns a confirmed sign-up form into an account. Returns null if the address already has one. */
+export async function openAccount(s) {
+  const f = s.form, set = {
+    name: f.name, phone: f.phone, company: f.company, password_hash: f.password_hash,
+    consent_version: f.consent_version, consent_at: f.consent_at, marketing_optin: f.marketing_optin ? 1 : 0,
+    email_verified_at: nowStr(), updated_at: nowStr(), ...(f.referred_by ? { referred_by: f.referred_by } : {}),
+  };
+  // An account from before this change may still be waiting for its first confirmation.
+  const old = await c.users.findOneAndUpdate({ email: s.email, email_verified_at: null }, { $set: set });
+  if (old) return String(old._id);
+  try { return String((await c.users.insertOne({ email: s.email, mfa_enabled: 0, ref_code: null, referred_by: null, created_at: nowStr(), ...set })).insertedId); }
+  catch (e) { if (e.code === 11000) return null; throw e; }
 }
 export async function verifyEmail(id) {
   await c.users.updateOne({ _id: oid(id) }, { $set: { email_verified_at: nowStr(), updated_at: nowStr() } });
@@ -143,9 +147,6 @@ export async function mayAutoMail(email, max = 3) {
   const row = await count().catch((e) => { if (e.code === 11000) return count(); throw e; });
   return row.n <= max;
 }
-export async function setReferredBy(id, code) {
-  await c.users.updateOne({ _id: oid(id) }, { $set: { referred_by: code } });
-}
 export async function userByRef(code) {
   return pub(await c.users.findOne({ ref_code: code }));
 }
@@ -183,27 +184,39 @@ export async function freshOtp(email, purpose) {
 export async function takeOtpAttempt(id, max = 5) {
   return Boolean(await c.otps.findOneAndUpdate({ _id: oid(id), consumed_at: null, attempts: { $lt: max } }, { $inc: { attempts: 1 } }));
 }
-export async function consumeOtp(id) {
-  const r = await c.otps.updateOne({ _id: oid(id), consumed_at: null }, { $set: { consumed_at: nowStr() } });
-  return r.modifiedCount === 1;
+/** Uses a code up. It is deleted, so it works once and nothing is left behind. */
+export async function useOtp(id) {
+  return (await c.otps.deleteOne({ _id: oid(id) })).deletedCount === 1;
 }
 export async function recentOtps(email) {
   return c.otps.countDocuments({ email: String(email).toLowerCase(), created_at: { $gt: nowStr(-3600 * 1000) } });
 }
-export async function purgeOtps(email) {
-  await c.otps.deleteMany({ email: String(email).toLowerCase() });
+export async function purgeOtps(email, purpose) {
+  await c.otps.deleteMany({ email: String(email).toLowerCase(), ...(purpose ? { purpose } : {}) });
 }
+
+/* ── sign-up forms waiting for the emailed code ────────────────────
+   Nothing becomes an account until the code from the email is typed into the
+   same browser that filled in the form. A form nobody confirms is gone in a day. */
+export async function createSignup(tokenHash, email, form, taken) {
+  const { insertedId } = await c.signups.insertOne({ token_hash: tokenHash, email, form: { ...form, phone: encrypt(form.phone) }, taken, created_dt: new Date() });
+  return String(insertedId);
+}
+export async function signupByToken(tokenHash) { return pub(await c.signups.findOne({ token_hash: tokenHash })); }
+export async function latestSignup(email) { return pub(await c.signups.find({ email, taken: false }).sort({ _id: -1 }).limit(1).next()); }
+export async function deleteSignups(email) { await c.signups.deleteMany({ email }); }
 
 /* ── sessions ──────────────────────────────────────────────────── */
 export async function createSession(tokenHash, userId, ip, ua, via = 'password') {
   await c.sessions.insertOne({
     token_hash: tokenHash, user_id: String(userId),
     created_at: nowStr(), expires_at: nowStr(30 * 86400 * 1000),
-    ip: ip || null, user_agent: ua || null, revoked_at: null, via, created_dt: new Date(),
+    ip: ip || null, user_agent: ua || null, revoked_at: null, via, v: 2, created_dt: new Date(),
   });
 }
 export async function sessionByHash(tokenHash) {
-  return pub(await c.sessions.findOne({ token_hash: tokenHash, revoked_at: null, expires_at: { $gt: nowStr() } }));
+  // v 2: made since December 2026. An older one was sent to every subdomain, so it no longer opens anything.
+  return pub(await c.sessions.findOne({ token_hash: tokenHash, v: 2, revoked_at: null, expires_at: { $gt: nowStr() } }));
 }
 export async function revokeSession(tokenHash) {
   await c.sessions.updateOne({ token_hash: tokenHash }, { $set: { revoked_at: nowStr() } });
@@ -212,7 +225,7 @@ export async function revokeAll(userId) {
   await c.sessions.updateMany({ user_id: String(userId) }, { $set: { revoked_at: nowStr() } });
 }
 export async function listSessions(userId) {
-  return (await c.sessions.find({ user_id: String(userId), revoked_at: null, expires_at: { $gt: nowStr() } })
+  return (await c.sessions.find({ user_id: String(userId), v: 2, revoked_at: null, expires_at: { $gt: nowStr() } })
     .sort({ _id: -1 }).project({ token_hash: 0 }).toArray()).map(pub);
 }
 
@@ -221,13 +234,18 @@ export async function ordersByUser(userId, email) {
   return (await c.orders.find({ $or: [{ user_id: String(userId) }, { email: ciEmail(email) }] })
     .sort({ _id: -1 }).toArray()).map(pub);
 }
+// A checkout that somebody opened on the payment page and never paid is not the
+// client's bill, even when it carries their email address. Only an invoice you
+// create has no `kind`. Once a checkout is paid, the client sees its receipt.
+const NOT_A_BILL = { kind: { $ne: null }, status: { $in: ['pending', 'abandoned'] } };
+const forClient = (p) => p && { ...p, ...(p.status === 'pending' ? { due_on: dueOn(p), overdue: isOverdue(p) } : {}) };
 export async function paymentsByUser(userId, email) {
-  return (await c.payments.find({ $or: [{ user_id: String(userId) }, { email: ciEmail(email) }] })
-    .sort({ _id: -1 }).toArray()).map(pub);
+  return (await c.payments.find({ $or: [{ user_id: String(userId) }, { email: ciEmail(email) }], $nor: [NOT_A_BILL] })
+    .sort({ _id: -1 }).toArray()).map(pub).map(forClient);
 }
 export async function enquiriesByEmail(email) {
   return (await c.enquiries.find({ email: ciEmail(email) }).sort({ _id: -1 }).limit(100)
-    .project({ interest: 1, message: 1, source: 1, status: 1, created_at: 1 }).toArray())
+    .project({ interest: 1, message: 1, source: 1, status: 1, created_at: 1, consent_version: 1, consent_at: 1 }).toArray())
     .map((e) => ({ ...pub(e), message: decrypt(e.message), created_at: fmtDate(e.created_at) }));
 }
 // enquiries.created_at is a BSON Date (written by the enquiry API): render it
@@ -249,6 +267,7 @@ export async function createPayment(p) {
     order_id: p.order_id ? String(p.order_id) : null,
     email: p.email, amount_inr: p.amount_inr, method: p.method,
     reference: p.reference, status: p.status, paid_at: p.paid_at, created_at: nowStr(),
+    ...(p.status === 'pending' ? { due_on: p.due_on || addDays(today(), DAYS_TO_PAY) } : {}),
   });
   return String(insertedId);
 }
@@ -264,17 +283,50 @@ export async function orderById(id) {
 }
 export async function paymentById(id, userId, email) {
   const _id = oid(id); if (!_id) return null;
-  return pub(await c.payments.findOne({ _id, $or: [{ user_id: String(userId) }, { email: ciEmail(email) }] }));
+  return pub(await c.payments.findOne({ _id, $or: [{ user_id: String(userId) }, { email: ciEmail(email) }], $nor: [NOT_A_BILL] }));
 }
 // Moves a payment from one status to the next, once. Returns null if it was not in `from`.
 export async function movePayment(id, from, to, { method = null, reference = null } = {}) {
   const set = { status: to, updated_at: nowStr() };
   if (to === 'received') Object.assign(set, { paid_at: nowStr(), reference: reference || 'Recorded by hand', ...(method ? { method } : {}) });
-  if (to === 'refunded') set.refunded_at = nowStr();
   const _id = oid(id);
   if (!_id) return null;
-  const r = await c.payments.updateOne({ _id, status: from }, { $set: set });
-  return r.modifiedCount === 1 ? pub(await c.payments.findOne({ _id })) : null;
+  const change = to === 'refunded' ? [{ $set: { ...set, refunded_at: nowStr(), refunded_inr: '$amount_inr' } }] : { $set: set };
+  return pub(await c.payments.findOneAndUpdate({ _id, status: from }, change, { returnDocument: 'after' }));
+}
+/** A refund that Razorpay reports. `inr` is the total refunded so far. Returns null when it is not news. */
+export async function recordRefund({ reference, inr }) {
+  const p = await c.payments.findOne({ reference, status: { $in: ['received', 'refunded'] } });
+  if (!p || inr <= (p.refunded_inr ?? (p.status === 'refunded' ? p.amount_inr : 0))) return null;
+  const full = inr >= p.amount_inr;
+  return pub(await c.payments.findOneAndUpdate({ _id: p._id, status: p.status, $or: [{ refunded_inr: { $exists: false } }, { refunded_inr: { $lt: inr } }] },
+    { $set: { refunded_inr: inr, refunded_at: nowStr(), updated_at: nowStr(), ...(full ? { status: 'refunded' } : {}) } }, { returnDocument: 'after' }));
+}
+/** Allows one reminder a day, and only for an invoice that is still unpaid. */
+export async function takeReminder(id) {
+  const _id = oid(id); if (!_id) return null;
+  return pub(await c.payments.findOneAndUpdate({ _id, status: 'pending', kind: null, email: { $ne: null }, $or: [{ reminded_at: null }, { reminded_at: { $lt: nowStr(-20 * 3600_000) } }] },
+    { $set: { reminded_at: nowStr() } }, { returnDocument: 'after' }));
+}
+/** Unpaid invoices that passed their date since the last look. Each is returned once. */
+export async function newlyOverdue(day) {
+  const list = (await c.payments.find({ status: 'pending', kind: null, overdue_told: null }).limit(500).toArray()).map(pub).filter((p) => dueOn(p) < day);
+  if (list.length) await c.payments.updateMany({ _id: { $in: list.map((p) => p._id) } }, { $set: { overdue_told: nowStr() } });
+  return list;
+}
+
+/* ── the promises in the privacy policy ────────────────────────────
+   An unfinished checkout leaves the dashboard after a week and is deleted a
+   month after that. An enquiry is deleted after 24 months. */
+export async function tidy() {
+  await c.payments.updateMany({ status: 'pending', kind: { $ne: null }, created_at: { $lt: nowStr(-7 * 86400_000) } }, { $set: { status: 'abandoned' } });
+  await c.payments.deleteMany({ status: 'abandoned', created_at: { $lt: nowStr(-37 * 86400_000) } });
+  const cut = new Date(); cut.setMonth(cut.getMonth() - 24);
+  await c.enquiries.deleteMany({ created_at: { $lt: cut } });
+}
+export async function editOrder(id, set) {
+  const _id = oid(id); if (!_id) return null;
+  return pub(await c.orders.findOneAndUpdate({ _id }, { $set: { ...set, updated_at: nowStr() } }, { returnDocument: 'after' }));
 }
 export async function setStage(stage, status, id) {
   await c.orders.updateOne({ _id: oid(id) }, { $set: { stage, status, updated_at: nowStr() } });
@@ -296,6 +348,7 @@ export async function anonEnquiries(email) {
 export async function forgetEmail(email) {
   await c.subscribers.deleteMany({ email: String(email).toLowerCase() });
   await c.authFails.deleteMany({ k: String(email).toLowerCase() });
+  await c.signups.deleteMany({ email: String(email).toLowerCase() });
 }
 
 /* ── tickets ───────────────────────────────────────────────────── */
@@ -336,70 +389,107 @@ export async function addCredit(userId, amount, reason) {
   await c.credits.insertOne({ user_id: String(userId), amount_inr: amount, reason, created_at: nowStr() });
 }
 
-/* ── admin: sessions + read-all views for the owner dashboard ───── */
-export async function createAdminSession(tokenHash, ip, ua) {
+/* ── admin: sign-in ────────────────────────────────────────────── */
+// `pw` is a fingerprint of the admin password at the time. When the password
+// changes in Render, no older sign-in matches it any more.
+export async function createAdminSession(tokenHash, pw, ip, ua) {
   await c.adminSessions.insertOne({
-    token_hash: tokenHash, created_at: nowStr(), created_dt: new Date(),
+    token_hash: tokenHash, pw, created_at: nowStr(), created_dt: new Date(),
     expires_at: nowStr(7 * 86400 * 1000), ip: ip || null, user_agent: ua || null,
   });
 }
-export async function adminSessionValid(tokenHash) {
-  return Boolean(await c.adminSessions.findOne({ token_hash: tokenHash, expires_at: { $gt: nowStr() } }));
+export async function adminSessionValid(tokenHash, pw) {
+  return Boolean(await c.adminSessions.findOne({ token_hash: tokenHash, pw, expires_at: { $gt: nowStr() } }));
 }
 export async function revokeAdminSession(tokenHash) {
   await c.adminSessions.deleteOne({ token_hash: tokenHash });
 }
+export async function revokeAdminSessions(exceptHash) {
+  await c.adminSessions.deleteMany({ token_hash: { $ne: exceptHash } });
+}
+export async function adminSessions(pw, currentHash) {
+  return (await c.adminSessions.find({ pw, expires_at: { $gt: nowStr() } }).sort({ _id: -1 }).toArray())
+    .map((s) => ({ created_at: s.created_at, ip: s.ip, user_agent: s.user_agent, current: s.token_hash === currentHash }));
+}
+/** The owner's authenticator app. The secret is stored encrypted, the recovery codes as fingerprints. */
+export async function adminSettings() {
+  const d = (await c.settings.findOne({ _id: 'admin' })) || {};
+  return { ...d, totp_secret: decrypt(d.totp_secret), totp_pending: decrypt(d.totp_pending) };
+}
+export async function setAdminTotpPending(secret) {
+  await c.settings.updateOne({ _id: 'admin' }, { $set: { totp_pending: encrypt(secret) } }, { upsert: true });
+}
+export async function setAdminTotp(secret, step, recovery) {
+  await c.settings.updateOne({ _id: 'admin' }, { $set: { totp_secret: encrypt(secret), totp_pending: null, totp_last_step: step, recovery } }, { upsert: true });
+}
+export async function useAdminStep(step) {
+  return (await c.settings.updateOne({ _id: 'admin', totp_last_step: { $lt: step } }, { $set: { totp_last_step: step } })).modifiedCount === 1;
+}
+export async function useAdminRecovery(hash) {
+  return (await c.settings.updateOne({ _id: 'admin', recovery: hash }, { $pull: { recovery: hash } })).modifiedCount === 1;
+}
 
-export async function adminAllEnquiries(limit = 500) {
-  return (await c.enquiries.find({}).sort({ created_at: -1, _id: -1 }).limit(limit).toArray())
-    .map((e) => ({ ...pub(e), message: decrypt(e.message), created_at: fmtDate(e.created_at) }));
+/* ── admin: lists, one page at a time, newest first ────────────── */
+const PAGE = 200;
+async function page(coll, filter, before) {
+  const from = oid(before), rows = await coll.find({ ...filter, ...(from ? { _id: { $lt: from } } : {}) }).sort({ _id: -1 }).limit(PAGE + 1).toArray();
+  const more = rows.length > PAGE; if (more) rows.pop();
+  return { rows: rows.map(pub), next: more ? String(rows[rows.length - 1]._id) : null, total: await coll.countDocuments(filter) };
+}
+export async function adminAllEnquiries(before) {
+  // sorted by date, with the id deciding between two of the same moment
+  const [at, id] = String(before || '').split('_'), d = new Date(at), older = oid(id) && !Number.isNaN(+d) ? { $or: [{ created_at: { $lt: d } }, { created_at: d, _id: { $lt: oid(id) } }] } : {};
+  const rows = await c.enquiries.find(older).sort({ created_at: -1, _id: -1 }).limit(PAGE + 1).toArray(), more = rows.length > PAGE; if (more) rows.pop();
+  const last = rows[rows.length - 1];
+  return { rows: rows.map((e) => ({ ...pub(e), message: decrypt(e.message), created_at: fmtDate(e.created_at) })), next: more ? `${last.created_at.toISOString()}_${last._id}` : null, total: await c.enquiries.countDocuments() };
 }
 export async function setEnquiryStatus(id, status) {
   const _id = oid(id); if (!_id) return false;
   const r = await c.enquiries.updateOne({ _id }, { $set: { status: String(status).slice(0, 40) } });
   return r.matchedCount === 1;
 }
-export async function adminAllOrders() {
-  return (await c.orders.find({}).sort({ _id: -1 }).limit(1000).toArray()).map(pub);
+export const adminAllOrders = (before) => page(c.orders, {}, before);
+export async function adminAllPayments(before) {
+  const r = await page(c.payments, { status: { $ne: 'abandoned' } }, before);
+  r.rows = r.rows.map((p) => (p.status === 'pending' && p.kind ? { ...p, unfinished: true } : forClient(p)));
+  return r;
 }
-export async function adminAllPayments() {
-  return (await c.payments.find({}).sort({ _id: -1 }).limit(1000).toArray()).map(pub);
-}
-export async function adminAllTickets() {
-  const tix = (await c.tickets.find({}).sort({ _id: -1 }).limit(500).toArray()).map(pub);
-  for (const t of tix) {
-    t.replies = await c.ticketReplies.find({ ticket_id: String(t._id || t.id) }).sort({ _id: 1 }).project({ _id: 0 }).toArray();
-    const u = await c.users.findOne({ _id: oid(t.user_id) }, { projection: { name: 1, email: 1 } });
-    t.client = u ? { name: u.name, email: u.email } : null;
+export async function adminAllTickets(before) {
+  const r = await page(c.tickets, {}, before), ids = r.rows.map((t) => t.id);
+  const replies = await c.ticketReplies.find({ ticket_id: { $in: ids } }).sort({ _id: 1 }).project({ _id: 0 }).toArray();
+  const people = await c.users.find({ _id: { $in: r.rows.map((t) => oid(t.user_id)).filter(Boolean) } }).project({ name: 1, email: 1 }).toArray();
+  for (const t of r.rows) {
+    t.replies = replies.filter((x) => x.ticket_id === t.id);
+    const u = people.find((x) => String(x._id) === t.user_id); t.client = u ? { name: u.name, email: u.email } : null;
   }
-  return tix;
+  return r;
 }
-export async function adminAllClients() {
-  return (await c.users.find({}).sort({ _id: -1 }).limit(1000)
-    .project({ password_hash: 0 }).toArray())
-    .map((u) => ({ id: String(u._id), name: u.name, email: u.email, phone: decrypt(u.phone) || '', company: u.company || '',
-      emailVerified: Boolean(u.email_verified_at), created_at: u.created_at }));
+export async function adminAllClients(before) {
+  const r = await page(c.users, {}, before);
+  r.rows = r.rows.map((u) => ({ id: u.id, name: u.name, email: u.email, phone: decrypt(u.phone) || '', company: u.company || '',
+    emailVerified: Boolean(u.email_verified_at), created_at: u.created_at }));
+  return r;
+}
+export async function removeMail(_id) { await c.outbox.deleteOne({ _id }); }
+export async function adminSubscribers() {
+  return (await c.subscribers.find().sort({ _id: -1 }).limit(5000).toArray()).map((s) => ({ email: s.email, created_at: fmtDate(s.created_at) || null }));
 }
 export async function adminStats() {
-  const [leads, clients, orders, tickets] = await Promise.all([
+  const [leads, clients, orders, tickets, newLeads, paid, subs, failed] = await Promise.all([
     c.enquiries.countDocuments(), c.users.countDocuments(), c.orders.countDocuments(),
-    c.tickets.countDocuments({ status: { $ne: 'closed' } }),
+    c.tickets.countDocuments({ status: { $ne: 'closed' } }), c.enquiries.countDocuments({ status: 'new' }),
+    c.payments.aggregate([{ $match: { status: 'received' } }, { $group: { _id: null, sum: { $sum: { $subtract: ['$amount_inr', { $ifNull: ['$refunded_inr', 0] }] } } } }]).toArray(),
+    c.subscribers.countDocuments(), c.outbox.countDocuments(),
   ]);
-  const newLeads = await c.enquiries.countDocuments({ status: 'new' });
-  const paid = await c.payments.aggregate([
-    { $match: { status: 'received' } }, { $group: { _id: null, sum: { $sum: '$amount_inr' } } },
-  ]).toArray();
-  const subs = await c.subscribers.countDocuments();
-  return { leads, newLeads, clients, orders, openTickets: tickets, revenue: paid[0]?.sum || 0, subscribers: subs };
+  return { leads, newLeads, clients, orders, openTickets: tickets, revenue: paid[0]?.sum || 0, subscribers: subs, failedMail: failed };
 }
 
-/* ── public payments: intents + coupon-aware settlement ────────── */
+/* ── public payments ───────────────────────────────────────────── */
 export async function createPendingPayment(p) {
   const { insertedId } = await c.payments.insertOne({
     user_id: null, order_id: null,
     email: p.email || null, payer_name: p.name || null,
-    amount_inr: p.amount_inr, base_inr: p.base_inr ?? p.amount_inr,
-    coupon: p.coupon || null, discount_inr: p.discount || 0,
+    amount_inr: p.amount_inr,
     method: 'gateway', reference: null, status: 'pending',
     kind: p.kind || 'payment', rzp_order_id: p.rzp_order_id, note: p.note || null,
     paid_at: null, created_at: nowStr(),
@@ -421,10 +511,11 @@ export async function markPaymentPaidByRzpOrder({ orderId, reference, paidPaise 
   const match = { $or: [{ rzp_order_id: id }, { rzp_order_ids: id }], ...(invoiceId ? { _id: oid(invoiceId) } : {}) };
   const doc = pub(await c.payments.findOne(match));
   if (!doc) return { found: false };
-  if (doc.status !== 'pending') return { found: true, alreadyPaid: true, payment: doc };
+  const waiting = ['pending', 'abandoned']; // a checkout from last month can still be paid
+  if (!waiting.includes(doc.status)) return { found: true, alreadyPaid: true, payment: doc };
   if (paidPaise !== null && Number(paidPaise) !== doc.amount_inr * 100) return { found: true, mismatch: true, payment: doc };
   const paid = { status: 'received', reference, paid_at: nowStr() };
-  const r = await c.payments.updateOne({ _id: doc._id, status: 'pending' }, { $set: paid });
+  const r = await c.payments.updateOne({ _id: doc._id, status: { $in: waiting } }, { $set: paid });
   if (r.modifiedCount !== 1) return { found: true, alreadyPaid: true, payment: pub(await c.payments.findOne({ _id: doc._id })) };
   return { found: true, alreadyPaid: false, payment: { ...doc, ...paid } };
 }
