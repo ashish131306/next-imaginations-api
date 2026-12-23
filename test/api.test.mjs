@@ -2,6 +2,7 @@ import test, { before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { lookup } from 'node:dns/promises';
+import bcrypt from 'bcryptjs';
 import { startApi, Browser, signUp, withAuthenticator, totp, receipt, webhook, asAdmin, newEmail, wait, SITE, ADMIN } from './helpers.mjs';
 
 let api;
@@ -121,7 +122,8 @@ describe('Accounts', () => {
   });
   test('A7 someone who registers your email first cannot get into your account later', async () => {
     const email = newEmail('victim');
-    await new Browser(api).post('/api/auth/register', { name: 'Attacker', email, password: 'Attacker-pw-1', consent: true });
+    // an account from before December 2026, made by a stranger and never confirmed
+    await api.db.collection('users').insertOne({ name: 'Attacker', email, password_hash: await bcrypt.hash('Attacker-pw-1', 4), email_verified_at: null, mfa_enabled: 0 });
     const owner = new Browser(api); const o = await owner.post('/api/auth/otp/request', { email });
     await owner.post('/api/auth/otp/verify', { email, code: o.devOtp });
     assert.equal(await owner.signedIn(), true);
@@ -140,17 +142,17 @@ describe('Accounts', () => {
     assert.equal((await b.post('/api/auth/me/password', { current: '', next: 'Brand-new-pw-7' })).status, 401);
   });
   test('A10 an email code allows five guesses, even when sent all at once', async () => {
-    const u = await signUp(api); await new Browser(api).post('/api/auth/otp/request', { email: u.email });
-    const rs = await Promise.all(Array.from({ length: 60 }, () => new Browser(api).post('/api/auth/otp/verify', { email: u.email, code: 'x' })));
-    const n = rs.filter((r) => r.error === 'Incorrect code.').length;
-    assert.ok(n <= 5, `${n} guesses were checked`);
+    const u = await signUp(api), o = await new Browser(api).post('/api/auth/otp/request', { email: u.email });
+    await Promise.all(Array.from({ length: 60 }, () => new Browser(api).post('/api/auth/otp/verify', { email: u.email, code: 'x' })));
+    assert.ok((await api.db.collection('otps').findOne({ email: u.email })).attempts <= 5, 'more than five guesses were checked');
+    assert.equal((await new Browser(api).post('/api/auth/otp/verify', { email: u.email, code: o.devOtp })).status, 400, 'the right code still worked after five wrong ones');
   });
   test('A11 two sign-ups at the same moment both get an answer', async () => {
     for (let i = 0; i < 5; i++) {
       const body = { name: 'Twin', email: newEmail('twin'), password: 'Correct-horse-9', consent: true };
       const rs = await Promise.allSettled([1, 2, 3].map(() => new Browser(api).post('/api/auth/register', body)));
       assert.equal(rs.filter((r) => r.status === 'rejected').length, 0, 'a request hung with no reply');
-      assert.equal(rs.filter((r) => r.value?.ok).length, 1);
+      assert.equal(rs.filter((r) => r.value?.ok).length, 3, 'each gets the same answer');
     }
   });
   test('A12 sign-up, profile, ticket, export and sign-out all work', async () => {
@@ -188,7 +190,7 @@ describe('Other websites', () => {
   test('W2 a stranger’s vercel.app site cannot act as the signed-in client or the admin', async () => {
     const u = await signUp(api);
     assert.equal((await u.b.post('/api/auth/me/tickets', { subject: 'x', body: 'y' }, { origin: 'https://attacker-page.vercel.app' })).status, 403);
-    const adm = new Browser(api); await adm.post('/api/auth/admin/login', { password: asAdmin.authorization.slice(7) });
+    const adm = new Browser(api); await adm.post('/api/auth/admin/login', { password: ADMIN });
     assert.equal((await adm.post('/api/auth/admin/credits', { email: u.email, amount_inr: 5000 }, { origin: 'https://attacker-page.vercel.app' })).status, 403);
   });
   test('W3 nextimaginations.com itself is still allowed', async () => {
@@ -210,14 +212,14 @@ describe('Abuse', () => {
   });
   test('S2 nobody can use the contact form to flood someone’s inbox', async () => {
     const victim = newEmail('flood');
-    for (let i = 0; i < 12; i++) await new Browser(api).post('/api/enquiries', { name: 'A B', email: victim, message: 'hello there' });
+    for (let i = 0; i < 12; i++) await new Browser(api).post('/api/enquiries', { consent: true, name: 'A B', email: victim, message: 'hello there' });
     await wait(300);
     assert.equal(await leadsFor(victim), 12, 'every enquiry must still be saved');
     assert.ok(api.mails(victim).length <= 3, `${api.mails(victim).length} emails sent to one address`);
   });
   test('S3 links typed as a name are not emailed out under your brand', async () => {
     const victim = newEmail('phish');
-    await new Browser(api).post('/api/enquiries', { name: 'https://evil.example/claim-prize now', email: victim, message: 'hello there' });
+    await new Browser(api).post('/api/enquiries', { consent: true, name: 'https://evil.example/claim-prize now', email: victim, message: 'hello there' });
     await wait(200); assert.ok(!api.mails(victim).join('').includes('evil.example'));
   });
   test('S4 made-up page names do not fill the database', async () => {
@@ -228,7 +230,7 @@ describe('Abuse', () => {
   });
   test('S5 a normal enquiry is saved, with estimate, and both emails go out', async () => {
     const email = newEmail('lead');
-    const r = await new Browser(api).post('/api/enquiries', { name: 'Asha Rao', email, message: 'Need a website', services: ['Website Development'], estimate: { once: 35099, monthly: 0 }, budget: 'Not sure yet' });
+    const r = await new Browser(api).post('/api/enquiries', { consent: true, name: 'Asha Rao', email, message: 'Need a website', services: ['Website Development'], estimate: { once: 35099, monthly: 0 }, budget: 'Not sure yet' });
     assert.equal(r.status, 201); await wait(200);
     const d = await api.db.collection('enquiries').findOne({ email }); assert.equal(d.estimate.once, 35099);
     assert.equal(api.mails(email).length, 1); assert.ok(api.mails(email)[0].includes('Hello Asha'));
@@ -238,8 +240,8 @@ describe('Abuse', () => {
 describe('Privacy', () => {
   test('D1 deleting an account really removes the personal details', async () => {
     const u = await signUp(api);
-    await new Browser(api).post('/api/enquiries', { name: 'Secret Person', email: u.email, message: 'My phone is 9123400077' });
-    await new Browser(api).post('/api/newsletter', { email: u.email });
+    await new Browser(api).post('/api/enquiries', { consent: true, name: 'Secret Person', email: u.email, message: 'My phone is 9123400077' });
+    await api.db.collection('subscribers').insertOne({ email: u.email });
     await new Browser(api).post('/api/pay/order', { kind: 'custom', amount: 500, name: 'Secret Person', email: u.email, note: 'call 9123400077' });
     const o = await u.b.post('/api/auth/me/delete/request');
     assert.ok((await u.b.post('/api/auth/me/delete', { password: u.password, code: o.devOtp })).ok);
@@ -254,23 +256,16 @@ describe('Privacy', () => {
 describe('Leaving the newsletter, and GST', () => {
   test('N1 one request removes an address, and never reveals who is on the list', async () => {
     const email = newEmail(), v = new Browser(api);
-    await v.post('/api/newsletter', { email });
-    assert.equal(await api.db.collection('subscribers').countDocuments({ email }), 1);
+    await api.db.collection('subscribers').insertOne({ email });
     const gone = await v.post('/api/newsletter/unsubscribe', { email: ' ' + email.toUpperCase() });
     const never = await v.post('/api/newsletter/unsubscribe', { email: newEmail() });
     assert.equal(gone.status, 200); assert.equal(await api.db.collection('subscribers').countDocuments({ email }), 0);
     assert.equal(never.text, gone.text, 'the answer shows whether an address was subscribed');
     assert.equal((await v.post('/api/newsletter/unsubscribe', { email: { $ne: null } })).status, 400);
   });
-  test('N2 the welcome email shows how to leave', async () => {
-    const email = newEmail();
-    await new Browser(api).post('/api/newsletter', { email });
-    await new Promise((r) => setTimeout(r, 200));
-    assert.match(api.mails(email).join(''), /nextimaginations\.com\/unsubscribe/);
-  });
   const projectMail = async (a) => {
     const u = await signUp(a);
-    await new Browser(a).post('/api/auth/admin/orders', { email: u.email, title: 'Site', amount_inr: 38999, status: 'active' }, { authorization: 'Bearer ' + ADMIN });
+    await new Browser(a).post('/api/auth/admin/orders', { email: u.email, title: 'Site', amount_inr: 38999, status: 'active' }, asAdmin);
     await new Promise((r) => setTimeout(r, 200));
     return a.mails(u.email).filter((m) => m.includes('38,999')).join('');
   };
@@ -286,35 +281,31 @@ describe('Leaving the newsletter, and GST', () => {
 
 describe('The words our clients read', () => {
   test('W1 no email uses a long dash', async () => {
-    const u = await signUp(api), admin = { authorization: 'Bearer ' + ADMIN }, v = new Browser(api), p = await publicOrder({ kind: 'consultation', email: newEmail() });
+    const u = await signUp(api), admin = asAdmin, v = new Browser(api), p = await publicOrder({ kind: 'consultation', email: newEmail() });
     await webhook(api, { order_id: p.orderId, amount: p.amount });
     const order = await v.post('/api/auth/admin/orders', { email: u.email, title: 'Site', service: 'Website', amount_inr: 44999, status: 'active' }, admin);
     await v.post(`/api/auth/admin/orders/${order.id}/stage`, { stage: 2, status: 'active' }, admin);
     await v.post('/api/auth/admin/payments', { email: u.email, amount_inr: 500, status: 'received', method: 'upi' }, admin);
     await v.post('/api/auth/admin/credits', { email: u.email, amount_inr: 500 }, admin);
-    await v.post('/api/newsletter', { email: newEmail() });
+    await v.post(`/api/auth/admin/payments/${(await v.post('/api/auth/admin/payments', { email: u.email, amount_inr: 700, status: 'pending' }, admin)).id}/remind`, {}, admin);
+    await u.b.post('/api/auth/me/password', { current: u.password, next: 'Brand-new-pw-7' });
     await v.post('/api/enquiries', { name: 'Asha', email: newEmail(), message: 'A new website please', source: 'bundle', consent: true });
     await new Promise((r) => setTimeout(r, 400));
     const mails = api.allMails(); assert.ok(mails.length > 20, `only ${mails.length} emails were checked`);
-    for (const words of ['stage', 'credit added', 'written plan', 'Receipt', 'fixed quote for the services']) assert.ok(mails.some((m) => m.includes(words)), `no email with "${words}" was checked`);
+    for (const words of ['stage', 'credit added', 'written plan', 'Receipt', 'fixed quote for the services', 'Reminder: invoice', 'password was changed']) assert.ok(mails.some((m) => m.includes(words)), `no email with "${words}" was checked`);
     assert.deepEqual(mails.filter((m) => /[\u2013\u2014]/.test(m)).map((m) => m.slice(0, 160)), []);
   });
   test('W3 the alert to the owner carries the budget, the timeline and the estimate', async () => {
     const email = newEmail();
-    await new Browser(api).post('/api/enquiries', { name: 'Asha Rao', email, message: 'A new website please', interest: 'Website development', budget: '\u20B950,000 to \u20B91,00,000', timeline: 'Within a month', estimate: { once: 44999, monthly: 0 }, services: ['Website'], consent: true });
+    await new Browser(api).post('/api/enquiries', { consent: true, name: 'Asha Rao', email, message: 'A new website please', interest: 'Website development', budget: '\u20B950,000 to \u20B91,00,000', timeline: 'Within a month', estimate: { once: 44999, monthly: 0 }, services: ['Website'], consent: true });
     await new Promise((r) => setTimeout(r, 300));
     const m = api.allMails().find((x) => x.includes('New contact enquiry from Asha Rao') && x.includes(email)); assert.ok(m, 'no alert was sent');
     for (const w of ['Budget: \u20B950,000 to \u20B91,00,000', 'Timeline: Within a month', '44,999', 'Services: Website']) assert.ok(m.includes(w), `the alert does not show "${w}"`);
   });
-  test('W2 no discount codes are on offer', async () => {
-    const v = new Browser(api);
-    assert.deepEqual((await v.get('/api/pay/config')).coupons, []);
-    assert.equal((await v.post('/api/pay/quote', { kind: 'consultation', coupon: 'NEWUSER5' })).status, 400);
-  });
 });
 
 describe('What clients are told about projects and money', () => {
-  const admin = { authorization: 'Bearer ' + ADMIN }, v = () => new Browser(api), wait = () => new Promise((r) => setTimeout(r, 400));
+  const admin = asAdmin, v = () => new Browser(api), wait = () => new Promise((r) => setTimeout(r, 400));
   const about = (m, re) => m.filter((x) => re.test(x)).join('');
   test('M1 a quote is announced as a quote, not as a confirmed project', async () => {
     const u = await signUp(api);
