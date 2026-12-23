@@ -3,6 +3,8 @@
 // mail is logged to the console so every flow stays testable in dev.
 
 import nodemailer from 'nodemailer';
+import { collections as c, once } from './db.js';
+import { encrypt, decrypt } from './crypto-fields.js';
 
 // Two transports: Brevo's HTTPS API (BREVO_API_KEY, works on hosts that
 // block SMTP ports: e.g. Render's free tier) or classic SMTP (SMTP_HOST).
@@ -108,42 +110,107 @@ async function sendViaBrevoApi({ to, subject, text, html, attachments }) {
   const d = await r.json().catch(() => ({}));
   if (!r.ok) {
     const err = new Error(d.message || `Brevo HTTP ${r.status}`);
-    err.response = JSON.stringify(d).slice(0, 200);
+    err.wrong = r.status === 400; // this one message is at fault, not the email service
     throw err;
   }
   return { messageId: d.messageId || 'brevo' };
 }
 
-// Core sender. Accepts optional `html` and `attachments` (nodemailer format).
-export async function sendMail({ to, subject, text, html, attachments }) {
-  to = oneLine(to);
-  subject = oneLine(subject).slice(0, 250);
+/* ── How much email the day allows ─────────────────────────────────
+   Brevo's free plan sends 300 emails a day. Emails that a form triggers by
+   itself (kind "auto", and codes for new sign-ups) may use only part of that, so a
+   flood of forms can never use up what clients are waiting for. */
+const DAILY = Number(process.env.MAIL_DAILY || 300), RESERVE = Number(process.env.MAIL_RESERVE || 100);
+const dayKey = () => 'total:' + new Date().toISOString().slice(0, 10);
+async function count(limit = Infinity) {
+  const _id = dayKey();
+  await c.mailLog.updateOne({ _id }, { $setOnInsert: { n: 0, ts: new Date() } }, { upsert: true }).catch((e) => { if (e.code !== 11000) throw e; });
+  return Boolean(await c.mailLog.findOneAndUpdate({ _id, ...(Number.isFinite(limit) ? { n: { $lt: limit } } : {}) }, { $inc: { n: 1 } }));
+}
+export async function mailToday() {
+  return { sent: (await c.mailLog.findOne({ _id: dayKey() }))?.n || 0, limit: DAILY };
+}
+
+/* ── Is the email service itself in trouble? ───────────────────────
+   Pages that promise an email say so to every visitor, whoever they are. */
+let lastOk = 0, lastFail = 0;
+export const mailTrouble = () => lastFail > lastOk && Date.now() - lastFail < 30 * 60_000;
+export const mailWarning = () => (mailTrouble() ? { warning: 'We are having trouble sending email right now, so it may arrive late. If you need help, call or WhatsApp +91 89300 06242.' } : {});
+
+async function deliver({ to, subject, text, html, attachments }) {
+  try {
+    if (BREVO_KEY) await sendViaBrevoApi({ to, subject, text, html, attachments });
+    else await transport.sendMail({
+      from: process.env.MAIL_FROM || `Next Imaginations <no-reply@nextimaginations.com>`,
+      to, subject, text: text || undefined, html: html || undefined, attachments: attachments || undefined,
+    });
+    lastOk = Date.now();
+  } catch (e) { if (!e.wrong) lastFail = Date.now(); throw e; }
+}
+
+/* ── Emails that could not be sent ─────────────────────────────────
+   Kept encrypted, tried again by themselves, and shown in the dashboard. A
+   sign-in code is only listed, never kept: by the time it arrived it would
+   have expired. */
+const RETRY_S = Number(process.env.MAIL_RETRY_S || 60);
+const WAITS = [1, 5, 30, 120, 480, 1440].map((n) => n * RETRY_S * 1000);
+async function keep(m, kind, e) {
+  if (kind === 'backup') return; // the next backup replaces it
+  const code = kind === 'code', body = JSON.stringify({ ...m, attachments: m.attachments?.map((a) => ({ ...a, content: Buffer.from(a.content).toString('base64') })) });
+  await c.outbox.insertOne({
+    kind, about: encrypt(JSON.stringify({ to: m.to, subject: code ? 'A sign-in or confirmation code' : m.subject })), payload: code ? null : encrypt(body),
+    error: String(e.message).slice(0, 200), tries: 1, next_at: code || e.wrong ? null : new Date(Date.now() + WAITS[0]), created_dt: new Date(),
+  });
+}
+async function tryAgain(doc) {
+  const m = JSON.parse(decrypt(doc.payload));
+  m.attachments = m.attachments?.map((a) => ({ ...a, content: Buffer.from(a.content, 'base64') }));
+  try { await count(); await deliver(m); await c.outbox.deleteOne({ _id: doc._id }); return true; }
+  catch (e) {
+    const wait = e.wrong ? null : WAITS[doc.tries];
+    await c.outbox.updateOne({ _id: doc._id }, { $set: { error: String(e.message).slice(0, 200), next_at: wait ? new Date(Date.now() + wait) : null }, $inc: { tries: 1 } });
+    return false;
+  }
+}
+/** Runs every minute. Each email is first put aside for five minutes, so it cannot be picked up twice. */
+export async function retryMail() {
+  for (let i = 0; i < 50; i++) {
+    const doc = await c.outbox.findOneAndUpdate({ next_at: { $lte: new Date() }, payload: { $ne: null } }, { $set: { next_at: new Date(Date.now() + 300_000) } }, { sort: { next_at: 1 } });
+    if (!doc || (!(await tryAgain(doc)) && mailTrouble())) return; // still down: leave the rest for later
+  }
+}
+export async function sendAgain(_id) {
+  const doc = _id && await c.outbox.findOneAndUpdate({ _id, payload: { $ne: null } }, { $set: { next_at: new Date(Date.now() + 300_000) } });
+  return doc ? tryAgain(doc) : null;
+}
+export async function failedMail() {
+  return (await c.outbox.find().sort({ _id: -1 }).limit(100).toArray()).map((d) => {
+    let about = {}; try { about = JSON.parse(decrypt(d.about)); } catch { /* saved with another key */ }
+    return { id: String(d._id), to: about.to || '', subject: about.subject || '', error: d.error, tries: d.tries, next_at: d.next_at, can_retry: Boolean(d.payload), created_at: d.created_dt };
+  });
+}
+
+/** Sends one email. It never throws. `kind` is "auto" for an email that a public
+ *  form triggers, "code" for a one-time code, "backup", or nothing for the rest.
+ *  `stranger` marks a code for somebody who is not a client yet. */
+export async function sendMail({ to, subject, text, html, attachments, kind, stranger }) {
+  const m = { to: oneLine(to), subject: oneLine(subject).slice(0, 250), text, html, attachments };
   if (!configured) {
     const att = attachments && attachments.length ? `\n  [+${attachments.length} attachment(s): ${attachments.map((a) => a.filename).join(', ')}]` : '';
-    console.log(`\n  [mail, dev fallback] to: ${to}\n  subject: ${subject}\n  ${String(text || '(html only)').replace(/\n/g, '\n  ')}${att}\n`);
+    console.log(`\n  [mail, dev fallback] to: ${m.to}\n  subject: ${m.subject}\n  ${String(text || '(html only)').replace(/\n/g, '\n  ')}${att}\n`);
     return { dev: true };
   }
   try {
-    if (BREVO_KEY) {
-      const info = await sendViaBrevoApi({ to, subject, text, html, attachments });
-      return { dev: false, ok: true, id: info.messageId };
+    if (!(await count(kind === 'auto' || stranger ? DAILY - RESERVE : Infinity))) {
+      if (await once(dayKey() + ':full')) await sendMail({ to: process.env.NOTIFY_EMAIL || process.env.SMTP_USER || BRAND.email, subject: 'The website is close to its daily email limit', text: `The website has sent ${DAILY - RESERVE} emails today. The last ${RESERVE} of the day are kept for sign-in codes, receipts and your replies to clients.\n\nNew enquiries are still saved. Please read them in your dashboard today: ${BRAND.site}/admin\n\nMany enquiries in a short time can mean that somebody is misusing the form.` });
+      return { ok: false, skipped: true };
     }
-    const info = await transport.sendMail({
-      from: process.env.MAIL_FROM || `Next Imaginations <no-reply@nextimaginations.com>`,
-      to, subject,
-      text: text || undefined,
-      html: html || undefined,
-      attachments: attachments || undefined,
-    });
-    return { dev: false, ok: true, id: info.messageId };
+    await deliver(m);
+    return { ok: true };
   } catch (e) {
-    // Surface the real reason (Brevo rejection, auth failure, unverified sender,
-    // network block) instead of failing silently.
-    console.error(`\n  ⚠  EMAIL FAILED → ${to}  |  subject: ${subject}`);
-    console.error(`     ${e.message}`);
-    if (e.response) console.error(`     server said: ${String(e.response).slice(0, 200)}`);
-    if (e.code) console.error(`     code: ${e.code}`);
-    return { dev: false, ok: false, error: e.message };
+    console.error(`[mail] not sent (${kind || 'message'}): ${e.message}`); // no address here: the dashboard shows it
+    await keep(m, kind || 'message', e).catch((x) => console.error('[mail] could not be kept for later:', x.message));
+    return { ok: false, error: e.message };
   }
 }
 
@@ -166,11 +233,11 @@ export async function verifyMail() {
 // Convenience: build a branded HTML email AND a plain-text fallback from the
 // same content, then send. `lines` is an array of paragraph strings (plain);
 // they're escaped for HTML and joined with newlines for text.
-export async function sendBranded({ to, subject, heading, lines, cta, attachments }) {
+export async function sendBranded({ to, subject, heading, lines, cta, attachments, kind }) {
   const bodyHtml = lines.map((l) => `<p style="margin:0 0 12px">${esc(l)}</p>`).join('');
   const html = renderEmail({ heading, bodyHtml, cta });
   const text = `${heading}\n\n${lines.join('\n\n')}${cta ? `\n\n${cta.label}: ${cta.url}` : ''}\n\nNext Imaginations\nnextimaginations.com | +91 89300 06242`;
-  return sendMail({ to, subject, text, html, attachments });
+  return sendMail({ to, subject, text, html, attachments, kind });
 }
 
 export function otpMail(code, purpose) {
@@ -179,7 +246,6 @@ export function otpMail(code, purpose) {
     login: 'sign in to your account',
     mfa: 'complete your two-step sign-in',
     delete: 'confirm deletion of your account',
-    password: 'reset your password',
   }[purpose] || 'continue';
   const bodyHtml =
     `<p style="margin:0 0 14px">Your one-time code to ${esc(why)} is:</p>

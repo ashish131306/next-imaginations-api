@@ -8,7 +8,7 @@
 // production, e.g. mongodb+srv://user:pass@cluster0.xxxxx.mongodb.net).
 
 import { encrypt, decrypt } from './crypto-fields.js';
-import { MongoClient, ObjectId } from 'mongodb';
+import { MongoClient } from 'mongodb';
 
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017';
 const DB_NAME = process.env.DB_NAME || 'next-imaginations';
@@ -46,6 +46,13 @@ export async function connectDb() {
     adminSessions: db.collection('admin_sessions'),
     twoStep: db.collection('two_step'),
     mailLog: db.collection('mail_log'),
+    signups: db.collection('signups'),       // sign-up forms waiting for the emailed code
+    settings: db.collection('settings'),     // the admin's authenticator, and what was last backed up
+    outbox: db.collection('outbox'),         // emails that could not be sent
+    alerts: db.collection('alerts'),         // what the owner has already been told
+    errors: db.collection('errors'),
+    jobs: db.collection('jobs'),
+    pageviews,
   });
 
   await enquiries.createIndexes([
@@ -64,6 +71,15 @@ export async function connectDb() {
   await db.collection('mail_log').createIndex({ ts: 1 }, { expireAfterSeconds: 86400, name: 'ttl_mail_log' });
   await db.collection('payments').createIndex({ rzp_order_id: 1 }, { name: 'idx_pay_rzp', sparse: true });
   await db.collection('payments').createIndex({ rzp_order_ids: 1 }, { name: 'idx_pay_rzp_all', sparse: true });
+
+  await db.collection('signups').createIndex({ token_hash: 1 }, { unique: true, name: 'uniq_signup' });
+  await db.collection('signups').createIndex({ email: 1 }, { name: 'idx_signup_email' });
+  await db.collection('signups').createIndex({ created_dt: 1 }, { expireAfterSeconds: 86400, name: 'ttl_signups' });
+  await db.collection('outbox').createIndex({ next_at: 1 }, { name: 'idx_outbox_due' });
+  await db.collection('outbox').createIndex({ created_dt: 1 }, { expireAfterSeconds: 30 * 86400, name: 'ttl_outbox' });
+  await db.collection('alerts').createIndex({ created_dt: 1 }, { expireAfterSeconds: 90 * 86400, name: 'ttl_alerts' });
+  await db.collection('errors').createIndex({ last_dt: 1 }, { expireAfterSeconds: 30 * 86400, name: 'ttl_errors' });
+  await db.collection('payments').createIndex({ reference: 1 }, { name: 'idx_pay_reference', sparse: true });
 
   // Round-trip ping so a bad URI/credentials fail at boot, not first request.
   await db.command({ ping: 1 });
@@ -88,6 +104,10 @@ export async function createEnquiry(data) {
     estimate: data.estimate && typeof data.estimate === 'object' ? data.estimate : null,
     ip: data.ip || null,
     user_agent: data.user_agent || null,
+    // When and to which version of the privacy policy the person agreed. A payment
+    // needs no tick box, so a lead made from a payment has no consent to record.
+    consent_version: data.consent_version || null,
+    consent_at: data.consent_version ? new Date() : null,
     status: 'new',
     created_at: new Date(),
   };
@@ -104,14 +124,6 @@ export async function countEnquiries() {
   return enquiries.countDocuments();
 }
 
-export async function setStatus(id, status) {
-  const { matchedCount } = await enquiries.updateOne(
-    { _id: new ObjectId(id) },
-    { $set: { status: String(status).slice(0, 40) } }
-  );
-  return matchedCount === 1;
-}
-
 /** Cheap daily page-view counter: one doc per (day, path). */
 export async function recordPageview(path) {
   const day = new Date().toISOString().slice(0, 10);
@@ -124,19 +136,20 @@ export async function recordPageview(path) {
   );
 }
 
-// Upsert a newsletter subscriber. Returns true if newly added, false if already on the list.
-export async function addSubscriber(email) {
-  const r = await collections.subscribers.updateOne(
-    { email: String(email).toLowerCase() },
-    { $setOnInsert: { email: String(email).toLowerCase(), created_at: new Date() } },
-    { upsert: true }
-  );
-  return Boolean(r.upsertedId);
-}
-
 // Removes a newsletter address. Saying whether it was there would reveal who subscribes.
 export async function removeSubscriber(email) {
   await collections.subscribers.deleteOne({ email: String(email).toLowerCase() });
+}
+
+/** True the first time a key is seen, false for the next 90 days. */
+export async function once(key) {
+  try { await collections.alerts.insertOne({ _id: String(key).slice(0, 300), created_dt: new Date() }); return true; }
+  catch (e) { if (e.code === 11000) return false; throw e; }
+}
+
+/** Asks the database for a sign of life. It reads no records, however many there are. */
+export async function ping() {
+  await client.db(DB_NAME).command({ ping: 1 });
 }
 
 export async function closeDb() {
